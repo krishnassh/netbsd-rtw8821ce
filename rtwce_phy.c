@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-3-Clause */
 /*
- * MAC, baseband and radio setup, and a passive scan, ported from Linux
+ * MAC, baseband and radio setup, ported from Linux
  * rtw88 (mac.c, phy.c, coex.c, rtw8821c.c).
  *
  * Copyright(c) 2018-2019  Realtek Corporation
@@ -27,33 +27,6 @@
 #define RF_BASE			0x2800
 #define RF_MASK			0xfffff
 
-#define RTK_PCI_RXBD_NUM	0x382
-#define RTK_PCI_RXBD_DESA	0x338
-#define RTK_PCI_RXBD_IDX	0x3b4
-#define RTK_PCI_RXBD_DMA_RESET	(BIT(15) | BIT(20))
-
-#define RX_COUNT		32
-#define RX_STRIDE		12288
-#define RX_BUFSIZE		11478
-#define RX_DESC_SIZE		24
-#define RX_DMA_SIZE		(PAGE_SIZE + RX_COUNT * RX_STRIDE)
-
-#define MAX_NETWORKS		64
-
-struct rtwce_rxbd {
-	uint16_t buf_size;
-	uint16_t pkt_size;
-	uint32_t dma;
-};
-
-struct rtwce_found {
-	uint8_t bssid[ETHER_ADDR_LEN];
-};
-
-struct rtwce_scan_state {
-	struct rtwce_found net[MAX_NETWORKS];
-	u_int nnet, frames, bad;
-};
 
 static void
 mask4(struct rtwce_softc *sc, uint32_t reg, uint32_t mask, uint32_t val)
@@ -199,7 +172,7 @@ rtwce_load_table(struct rtwce_softc *sc, enum rtwce_table type,
 #define LOAD(sc, type, t) rtwce_load_table((sc), (type), (t), __arraycount(t))
 
 /* Queues, packet buffer layout and MAC registers. */
-static int
+int
 rtwce_mac_init(struct rtwce_softc *sc)
 {
 	/* 512 pages of TX buffer; the last 52 are reserved. */
@@ -292,7 +265,7 @@ rtwce_mac_init(struct rtwce_softc *sc)
 	return 0;
 }
 
-static void
+void
 rtwce_phy_init(struct rtwce_softc *sc)
 {
 	uint8_t v;
@@ -368,8 +341,48 @@ rtwce_antenna(struct rtwce_softc *sc, bool is5g)
 	set1(sc, 0x67, BIT(5) | BIT(4));
 }
 
-/* Tune to a 20 MHz channel. */
+/*
+ * Set the transmit power of the CCK and OFDM rates: the card's calibrated
+ * base value plus the by-rate offset, never above the regulatory limit.
+ */
 static void
+rtwce_set_txpower(struct rtwce_softc *sc, u_int chan)
+{
+	static const uint32_t swing[4] = { 0x200, 0x16a, 0x101, 0x0b6 };
+	const u_int group = chan <= 2 ? 0 : chan <= 5 ? 1 : chan <= 8 ? 2 : 3;
+	uint32_t word = 0;
+	u_int rate;
+
+	mask4(sc, 0xc1c, 0xffe00000,
+	    swing[(sc->sc_swing > 9 ? 0 : sc->sc_swing) / 3]);
+
+	/* Rates 0-3 are CCK, 4-11 are OFDM. */
+	for (rate = 0; rate < 12; rate++) {
+		const bool cck = rate < 4;
+		int base, ref, limit, off, idx;
+
+		base = cck ? sc->sc_pwr_cck[group] : sc->sc_pwr_ht40[group];
+		if (base > 0x3f)
+			base = 0x20;		/* not programmed */
+		if (!cck)
+			base += sc->sc_pwr_ofdm_diff;
+		ref = cck ? rtwce_rate_cck[3] : rtwce_rate_ofdm[7];
+		limit = (cck ? rtwce_limit_cck : rtwce_limit_ofdm)[chan - 1];
+		off = (cck ? rtwce_rate_cck[rate] :
+		    rtwce_rate_ofdm[rate - 4]) - ref;
+		off = imin(off, limit - ref);
+		idx = imax(0, imin(base + off, 0x3f));
+
+		word |= (uint32_t)idx << ((rate & 3) * 8);
+		if ((rate & 3) == 3) {
+			WR4(sc, 0x1d00 + (rate & ~3), word);
+			word = 0;
+		}
+	}
+}
+
+/* Tune to a 20 MHz channel. */
+void
 rtwce_set_channel(struct rtwce_softc *sc, u_int chan)
 {
 	const bool is5g = chan > 14;
@@ -456,174 +469,6 @@ rtwce_set_channel(struct rtwce_softc *sc, u_int chan)
 	mask4(sc, 0x8f0, BIT(31), 0);
 
 	rtwce_antenna(sc, is5g);
-}
-
-static int
-rtwce_rx_alloc(struct rtwce_softc *sc)
-{
-	struct rtwce_rxbd *bd;
-	void *kva;
-	uint32_t pa;
-	u_int i;
-	int error, nsegs;
-
-	error = bus_dmamem_alloc(sc->sc_dmat, RX_DMA_SIZE, PAGE_SIZE, 0,
-	    &sc->sc_rxseg, 1, &nsegs, BUS_DMA_WAITOK);
-	if (error)
-		return error;
-	error = bus_dmamem_map(sc->sc_dmat, &sc->sc_rxseg, nsegs, RX_DMA_SIZE,
-	    &kva, BUS_DMA_WAITOK | BUS_DMA_COHERENT);
-	if (error)
-		goto free;
-	error = bus_dmamap_create(sc->sc_dmat, RX_DMA_SIZE, 1, RX_DMA_SIZE, 0,
-	    BUS_DMA_WAITOK, &sc->sc_rxmap);
-	if (error)
-		goto unmap;
-	error = bus_dmamap_load(sc->sc_dmat, sc->sc_rxmap, kva, RX_DMA_SIZE,
-	    NULL, BUS_DMA_WAITOK);
-	if (error)
-		goto destroy;
-
-	sc->sc_rx = kva;
-	sc->sc_rxnext = 0;
-	memset(sc->sc_rx, 0, RX_DMA_SIZE);
-	bd = kva;
-	pa = sc->sc_rxmap->dm_segs[0].ds_addr;
-	for (i = 0; i < RX_COUNT; i++) {
-		bd[i].buf_size = htole16(RX_BUFSIZE);
-		bd[i].dma = htole32(pa + PAGE_SIZE + i * RX_STRIDE);
-	}
-	bus_dmamap_sync(sc->sc_dmat, sc->sc_rxmap, 0, RX_DMA_SIZE,
-	    BUS_DMASYNC_PREREAD | BUS_DMASYNC_PREWRITE);
-	return 0;
-
-destroy:
-	bus_dmamap_destroy(sc->sc_dmat, sc->sc_rxmap);
-unmap:
-	bus_dmamem_unmap(sc->sc_dmat, kva, RX_DMA_SIZE);
-free:
-	bus_dmamem_free(sc->sc_dmat, &sc->sc_rxseg, 1);
-	return error;
-}
-
-static void
-rtwce_rx_free(struct rtwce_softc *sc)
-{
-	bus_dmamap_unload(sc->sc_dmat, sc->sc_rxmap);
-	bus_dmamap_destroy(sc->sc_dmat, sc->sc_rxmap);
-	bus_dmamem_unmap(sc->sc_dmat, sc->sc_rx, RX_DMA_SIZE);
-	bus_dmamem_free(sc->sc_dmat, &sc->sc_rxseg, 1);
-}
-
-/* Print each network once, from its beacons and probe responses. */
-static void
-rtwce_frame(struct rtwce_softc *sc, struct rtwce_scan_state *st,
-    const uint8_t *f, u_int len, u_int chan)
-{
-	char name[33];
-	u_int off, i, n;
-
-	if (len < 36 || (f[0] != 0x80 && f[0] != 0x50))
-		return;
-	for (i = 0; i < st->nnet; i++)
-		if (memcmp(st->net[i].bssid, f + 16, ETHER_ADDR_LEN) == 0)
-			return;
-	if (st->nnet == MAX_NETWORKS)
-		return;
-	memcpy(st->net[st->nnet++].bssid, f + 16, ETHER_ADDR_LEN);
-
-	name[0] = '\0';
-	for (off = 36; off + 2 <= len && off + 2 + f[off + 1] <= len;
-	    off += 2 + f[off + 1]) {
-		if (f[off] == 0) {		/* SSID */
-			n = uimin(f[off + 1], 32);
-			for (i = 0; i < n; i++) {
-				const uint8_t c = f[off + 2 + i];
-				name[i] = c >= 0x20 && c != 0x7f ? c : '?';
-			}
-			name[n] = '\0';
-		} else if (f[off] == 3 && f[off + 1] == 1)
-			chan = f[off + 2];	/* DS parameter set */
-	}
-	aprint_normal_dev(sc->sc_dev, "found \"%s\" %s channel %u\n", name,
-	    ether_sprintf(f + 16), chan);
-}
-
-static void
-rtwce_rx_poll(struct rtwce_softc *sc, struct rtwce_scan_state *st, u_int chan)
-{
-	struct rtwce_rxbd * const bd = (void *)sc->sc_rx;
-	const u_int hw = (RD4(sc, RTK_PCI_RXBD_IDX) >> 16) & 0xfff;
-
-	if (hw >= RX_COUNT)
-		return;
-	bus_dmamap_sync(sc->sc_dmat, sc->sc_rxmap, 0, RX_DMA_SIZE,
-	    BUS_DMASYNC_POSTREAD | BUS_DMASYNC_POSTWRITE);
-	while (sc->sc_rxnext != hw) {
-		const u_int i = sc->sc_rxnext;
-		const uint8_t *p = sc->sc_rx + PAGE_SIZE + i * RX_STRIDE;
-		const uint32_t w0 = le32dec(p), w2 = le32dec(p + 8);
-		const u_int len = w0 & 0x3fff;
-		const u_int off = RX_DESC_SIZE + ((w0 >> 16) & 0xf) * 8 +
-		    ((w0 >> 24) & 3);
-
-		st->frames++;
-		if (w0 & (BIT(14) | BIT(15)))		/* CRC, ICV */
-			st->bad++;
-		else if (!(w2 & BIT(28)) && len >= 4 &&	/* not firmware */
-		    off + len <= RX_BUFSIZE)
-			rtwce_frame(sc, st, p + off, len - 4, chan);
-
-		bd[i].buf_size = htole16(RX_BUFSIZE);
-		bd[i].pkt_size = 0;
-		sc->sc_rxnext = (i + 1) % RX_COUNT;
-	}
-	bus_dmamap_sync(sc->sc_dmat, sc->sc_rxmap, 0, RX_DMA_SIZE,
-	    BUS_DMASYNC_PREREAD | BUS_DMASYNC_PREWRITE);
-	WR2(sc, RTK_PCI_RXBD_IDX, sc->sc_rxnext);
-}
-
-/* Listen on each channel and print the networks heard.  Never transmits. */
-void
-rtwce_scan(struct rtwce_softc *sc)
-{
-	static const uint8_t channels[] = {
-		1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13,
-		36, 40, 44, 48, 149, 153, 157, 161, 165
-	};
-	struct rtwce_scan_state *st;
-	u_int i, t;
-
-	if (rtwce_rx_alloc(sc)) {
-		aprint_error_dev(sc->sc_dev, "can't allocate RX memory\n");
-		return;
-	}
-	st = kmem_zalloc(sizeof(*st), KM_SLEEP);
-
-	/* Firmware is up: restart the rings and add the receive ring. */
-	rtwce_ring_setup(sc);
-	WR2(sc, RTK_PCI_RXBD_NUM, RX_COUNT);
-	WR4(sc, RTK_PCI_RXBD_DESA, sc->sc_rxmap->dm_segs[0].ds_addr);
-	WR4(sc, 0x39c, 0xffffffff);
-	SET4(sc, 0x300, RTK_PCI_RXBD_DMA_RESET);
-
-	if (rtwce_mac_init(sc)) {
-		aprint_error_dev(sc->sc_dev, "MAC setup failed\n");
-		goto out;
-	}
-	rtwce_phy_init(sc);
-	for (i = 0; i < __arraycount(channels); i++) {
-		rtwce_set_channel(sc, channels[i]);
-		for (t = 0; t < 30; t++) {	/* 300 ms */
-			delay(10000);
-			rtwce_rx_poll(sc, st, channels[i]);
-		}
-	}
-	aprint_normal_dev(sc->sc_dev,
-	    "scan: %u networks, %u frames, %u bad\n",
-	    st->nnet, st->frames, st->bad);
-out:
-	WR1(sc, REG_CR, 0);
-	kmem_free(st, sizeof(*st));
-	rtwce_rx_free(sc);
+	if (chan >= 1 && chan <= 11)
+		rtwce_set_txpower(sc, chan);
 }

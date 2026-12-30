@@ -3,7 +3,17 @@
 
 #include <sys/param.h>
 #include <sys/bus.h>
+#include <sys/callout.h>
 #include <sys/device.h>
+#include <sys/socket.h>
+
+#include <net/if.h>
+#include <net/if_ether.h>
+#include <net/if_media.h>
+
+#include <net80211/ieee80211_var.h>
+
+#include <dev/pci/pcivar.h>
 
 #define BIT(n)			(1U << (n))
 #define GENMASK(h, l)		((uint32_t)__BITS(h, l))
@@ -57,11 +67,28 @@
 #define RTWCE_DMA_BUF		8192
 #define RTWCE_DMA_SIZE		16384
 
+struct rtwce_dma {
+	bus_dmamap_t		map;
+	bus_dma_segment_t	seg;
+	uint8_t			*kva;
+	size_t			size;
+};
+
 /* TX buffer descriptor, from pci.h. */
 struct rtwce_txbd {
 	uint16_t buf_size;
 	uint16_t psb_len;
 	uint32_t dma;
+};
+
+#define RTWCE_TXQ_MGMT		0
+#define RTWCE_TXQ_DATA		1
+#define RTWCE_NTXQ		2
+
+struct rtwce_txq {
+	struct rtwce_dma	dma;	/* ring, then packet buffers */
+	u_int			cur;	/* next slot to fill */
+	u_int			done;	/* oldest slot not yet sent */
 };
 
 struct rtwce_softc {
@@ -72,19 +99,39 @@ struct rtwce_softc {
 	uint8_t			sc_cut;
 
 	bus_dma_tag_t		sc_dmat;
-	bus_dmamap_t		sc_map;
-	bus_dma_segment_t	sc_seg;
-	uint8_t			*sc_dma;
-
-	bus_dmamap_t		sc_rxmap;
-	bus_dma_segment_t	sc_rxseg;
-	uint8_t			*sc_rx;		/* RX ring, then buffers */
+	struct rtwce_dma	sc_fwdma;	/* firmware and idle rings */
+	struct rtwce_dma	sc_rxdma;
+	struct rtwce_txq	sc_txq[RTWCE_NTXQ];
 	u_int			sc_rxnext;
 
+	/* From the eFuse. */
+	uint8_t			sc_mac[6];
 	uint8_t			sc_rfe;		/* RF front end type */
 	uint8_t			sc_pkg;
 	uint8_t			sc_xtal;	/* crystal calibration */
+	uint8_t			sc_swing;
+	uint8_t			sc_pwr_cck[6];
+	uint8_t			sc_pwr_ht40[5];
+	int8_t			sc_pwr_ofdm_diff;
 	uint32_t		sc_cck[3];
+
+	/* PCI and interrupt. */
+	pci_chipset_tag_t	sc_pc;
+	pcitag_t		sc_tag;
+	pcireg_t		sc_csr;
+	pci_intr_handle_t	*sc_pihp;
+	void			*sc_ih;
+	void			*sc_sih;
+
+	/* 802.11 */
+	struct ethercom		sc_ec;
+	struct ieee80211com	sc_ic;
+	int			(*sc_newstate)(struct ieee80211com *,
+				    enum ieee80211_state, int);
+	callout_t		sc_scan_to;
+	int			sc_tx_timer;
+	bool			sc_attached;
+	bool			sc_running;
 };
 
 #define RD1(sc, r)	bus_space_read_1((sc)->sc_st, (sc)->sc_sh, (r))
@@ -96,6 +143,17 @@ struct rtwce_softc {
 #define SET4(sc, r, b)	WR4((sc), (r), RD4((sc), (r)) | (b))
 #define CLR4(sc, r, b)	WR4((sc), (r), RD4((sc), (r)) & ~(b))
 
+/* rtwce_hw.c */
 void	rtwce_ring_setup(struct rtwce_softc *);
 int	rtwce_wait(struct rtwce_softc *, uint32_t, uint32_t, uint32_t, int);
-void	rtwce_scan(struct rtwce_softc *);
+int	rtwce_dma_alloc(struct rtwce_softc *, struct rtwce_dma *, size_t);
+void	rtwce_dma_free(struct rtwce_softc *, struct rtwce_dma *);
+int	rtwce_power_on(struct rtwce_softc *);
+int	rtwce_power_switch(struct rtwce_softc *, bool);
+int	rtwce_read_mac(struct rtwce_softc *, uint8_t *);
+int	rtwce_firmware(struct rtwce_softc *);
+
+/* rtwce_phy.c */
+int	rtwce_mac_init(struct rtwce_softc *);
+void	rtwce_phy_init(struct rtwce_softc *);
+void	rtwce_set_channel(struct rtwce_softc *, u_int);

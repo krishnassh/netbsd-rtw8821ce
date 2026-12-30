@@ -5975,3 +5975,13 @@ static const uint32_t rtwce_tbl_rf_a[] = {
 	0xB0000000,	0x00000000,
 
 };
+
+/*
+ * 2.4 GHz transmit power, in 0.5 dB steps.  By-rate values are from
+ * rtw8821c_bb_pg_type0.  The limits for channels 1-11 are the lowest of
+ * all regulatory domains in rtw8821c_txpwr_lmt_type0.
+ */
+static const int8_t rtwce_rate_cck[4] = { 38, 36, 34, 32 };
+static const int8_t rtwce_rate_ofdm[8] = { 36, 36, 36, 36, 34, 32, 30, 28 };
+static const int8_t rtwce_limit_cck[11] = { 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28 };
+static const int8_t rtwce_limit_ofdm[11] = { 30, 30, 30, 30, 30, 30, 30, 30, 30, 26, 22 };

@@ -5,670 +5,670 @@
  * Copyright(c) 2018-2019  Realtek Corporation
  * NetBSD port, 2026.
  *
- * Attach, power on, read the MAC address, load the firmware, then listen
- * on each channel and print the networks heard.  No net80211 yet.
+ * Station mode, 2.4 GHz channels 1-11, 802.11b/g, WPA with software
+ * encryption.
  */
 
 #include <sys/cdefs.h>
 #include <sys/param.h>
-#include <sys/bus.h>
-#include <sys/device.h>
 #include <sys/endian.h>
-#include <sys/kmem.h>
+#include <sys/intr.h>
+#include <sys/kernel.h>
+#include <sys/mbuf.h>
 #include <sys/module.h>
+#include <sys/sockio.h>
 #include <sys/systm.h>
 
+#include <net/bpf.h>
+#include <net/if.h>
+#include <net/if_dl.h>
 #include <net/if_ether.h>
+#include <net/if_media.h>
 
-#include <dev/firmload.h>
 #include <dev/pci/pcidevs.h>
 #include <dev/pci/pcireg.h>
 #include <dev/pci/pcivar.h>
 
 #include "rtwcevar.h"
 
-/* Power sequence format, from rtw88 main.h. */
-struct rtw_pwr_seq_cmd {
-	uint16_t offset;
-	uint8_t cut_mask;
-	uint8_t intf_mask;
-	uint8_t base:4;
-	uint8_t cmd:4;
-	uint8_t mask;
-	uint8_t value;
+#define RTWCE_BAR		PCI_BAR(2)
+
+/* PCIe DMA and interrupt registers, from pci.h. */
+#define RTK_PCI_HIMR0		0x0b0
+#define RTK_PCI_HISR0		0x0b4
+#define RTK_IMR_ROK		BIT(0)
+#define RTK_IMR_RDU		BIT(1)
+#define RTK_IMR_BEDOK		BIT(4)
+#define RTK_IMR_MGNTDOK		BIT(6)
+#define RTWCE_IMR \
+    (RTK_IMR_ROK | RTK_IMR_RDU | RTK_IMR_BEDOK | RTK_IMR_MGNTDOK)
+#define RTK_PCI_RXBD_NUM	0x382
+#define RTK_PCI_RXBD_DESA	0x338
+#define RTK_PCI_RXBD_IDX	0x3b4
+#define RTK_PCI_RWPTR_CLR	0x39c
+
+static const struct {
+	uint16_t desa, num, idx;
+	uint8_t qsel;
+} rtwce_txreg[RTWCE_NTXQ] = {
+	[RTWCE_TXQ_MGMT] = { 0x310, 0x380, 0x3b0, 18 },
+	[RTWCE_TXQ_DATA] = { 0x328, 0x388, 0x3a8, 0 },
 };
 
-#define RTW_PWR_CMD_READ	0x00
-#define RTW_PWR_CMD_WRITE	0x01
-#define RTW_PWR_CMD_POLLING	0x02
-#define RTW_PWR_CMD_DELAY	0x03
-#define RTW_PWR_CMD_END		0x04
+#define TX_COUNT		32
+#define TX_STRIDE		2560
+#define TX_DESC_SIZE		48
+#define TX_DMA_SIZE		(PAGE_SIZE + TX_COUNT * TX_STRIDE)
 
-#define RTW_PWR_ADDR_MAC	0x00
-#define RTW_PWR_ADDR_USB	0x01
-#define RTW_PWR_ADDR_PCIE	0x02
-#define RTW_PWR_ADDR_SDIO	0x03
+#define RX_COUNT		32
+#define RX_STRIDE		12288
+#define RX_BUFSIZE		11478
+#define RX_DESC_SIZE		24
+#define RX_DMA_SIZE		(PAGE_SIZE + RX_COUNT * RX_STRIDE)
 
-#define RTW_PWR_INTF_SDIO_MSK	BIT(0)
-#define RTW_PWR_INTF_USB_MSK	BIT(1)
-#define RTW_PWR_INTF_PCI_MSK	BIT(2)
-#define RTW_PWR_INTF_ALL_MSK	(BIT(0) | BIT(1) | BIT(2) | BIT(3))
+/* Hardware rate codes and rate tables. */
+#define RATE_1M			0x00
+#define RATE_6M			0x04
+#define RATE_24M		0x08
+#define RATEID_G		7
+#define RATEID_B		8
 
-#define RTW_PWR_CUT_TEST_MSK	BIT(0)
-#define RTW_PWR_CUT_A_MSK	BIT(1)
-#define RTW_PWR_CUT_B_MSK	BIT(2)
-#define RTW_PWR_CUT_C_MSK	BIT(3)
-#define RTW_PWR_CUT_D_MSK	BIT(4)
-#define RTW_PWR_CUT_E_MSK	BIT(5)
-#define RTW_PWR_CUT_F_MSK	BIT(6)
-#define RTW_PWR_CUT_G_MSK	BIT(7)
-#define RTW_PWR_CUT_ALL_MSK	0xFF
-
-enum { RTW_PWR_DELAY_US, RTW_PWR_DELAY_MS };
-
-#include "rtwce_pwrseq.h"
+struct rtwce_rxbd {
+	uint16_t buf_size;
+	uint16_t pkt_size;
+	uint32_t dma;
+};
 
 static int	rtwce_match(device_t, cfdata_t, void *);
 static void	rtwce_attach(device_t, device_t, void *);
 static int	rtwce_detach(device_t, int);
+static int	rtwce_init(struct ifnet *);
+static void	rtwce_stop(struct ifnet *, int);
+static void	rtwce_start(struct ifnet *);
 
 CFATTACH_DECL_NEW(rtwce, sizeof(struct rtwce_softc),
     rtwce_match, rtwce_attach, rtwce_detach, NULL);
 
-static int
-rtwce_poll(struct rtwce_softc *sc, const struct rtw_pwr_seq_cmd *cmd)
-{
-	int i;
-
-	for (i = 0; i < RTWCE_POLL_COUNT; i++) {
-		if ((RD1(sc, cmd->offset) & cmd->mask) ==
-		    (cmd->value & cmd->mask))
-			return 0;
-		delay(50);
-	}
-	return ETIMEDOUT;
-}
-
-static int
-rtwce_run_pwr_seq(struct rtwce_softc *sc,
-    const struct rtw_pwr_seq_cmd * const *seq)
-{
-	const struct rtw_pwr_seq_cmd *c;
-	const uint8_t cut_mask = 1U << (sc->sc_cut + 1);
-	uint8_t v;
-
-	for (; *seq != NULL; seq++) {
-		for (c = *seq; c->cmd != RTW_PWR_CMD_END; c++) {
-			if (!(c->intf_mask & RTW_PWR_INTF_PCI_MSK) ||
-			    !(c->cut_mask & cut_mask))
-				continue;
-
-			switch (c->cmd) {
-			case RTW_PWR_CMD_WRITE:
-				v = RD1(sc, c->offset) & ~c->mask;
-				WR1(sc, c->offset, v | (c->value & c->mask));
-				break;
-			case RTW_PWR_CMD_POLLING:
-				if (rtwce_poll(sc, c) == 0)
-					break;
-				/* PCIe: toggle PFM_WOWL and try once more. */
-				v = RD1(sc, REG_SYS_PW_CTRL);
-				WR1(sc, REG_SYS_PW_CTRL, v | BIT_PFM_WOWL);
-				WR1(sc, REG_SYS_PW_CTRL, v & ~BIT_PFM_WOWL);
-				if (rtwce_poll(sc, c) == 0)
-					break;
-				aprint_error_dev(sc->sc_dev,
-				    "power poll timed out at 0x%x\n",
-				    c->offset);
-				return ETIMEDOUT;
-			case RTW_PWR_CMD_DELAY:
-				if (c->value == RTW_PWR_DELAY_US)
-					delay(c->offset);
-				else
-					delay(c->offset * 1000);
-				break;
-			case RTW_PWR_CMD_READ:
-				break;
-			default:
-				return EINVAL;
-			}
-		}
-	}
-	return 0;
-}
-
+/* Add the transmit and receive rings to the chip. */
 static void
-rtwce_pre_system_cfg(struct rtwce_softc *sc)
+rtwce_data_rings(struct rtwce_softc *sc)
 {
-	WR1(sc, REG_RSV_CTRL, 0);
-	SET4(sc, REG_HCI_OPT_CTRL, BIT_USB_SUS_DIS);
+	struct rtwce_rxbd *bd = (void *)sc->sc_rxdma.kva;
+	const uint32_t rxpa = sc->sc_rxdma.map->dm_segs[0].ds_addr;
+	u_int i, q;
 
-	/* Pin mux. */
-	SET4(sc, REG_PAD_CTRL1, BIT_PAPE_WLBT_SEL | BIT_LNAON_WLBT_SEL);
-	CLR4(sc, REG_LED_CFG, BIT_PAPE_SEL_EN | BIT_LNAON_SEL_EN);
-	SET4(sc, REG_GPIO_MUXCFG, BIT_WLRFE_4_5_EN);
-
-	/* Keep baseband and RF off. */
-	WR1(sc, REG_SYS_FUNC_EN, RD1(sc, REG_SYS_FUNC_EN) &
-	    ~(BIT_FEN_BB_RSTB | BIT_FEN_BB_GLB_RST));
-	WR1(sc, REG_RF_CTRL, RD1(sc, REG_RF_CTRL) &
-	    ~(BIT_RF_SDM_RSTB | BIT_RF_RSTB | BIT_RF_EN));
-	CLR4(sc, REG_WLRF1, BIT_WLRF1_BBRF_EN);
-}
-
-/* Returns EALREADY if the chip is already in the requested state. */
-static int
-rtwce_power_switch(struct rtwce_softc *sc, bool on)
-{
-	uint8_t rpwm;
-
-	/* Firmware left running (warm reboot from another OS): wake it. */
-	rpwm = RD1(sc, RTWCE_RPWM);
-	if (RD2(sc, REG_MCUFW_CTRL) == 0xc078)
-		WR1(sc, RTWCE_RPWM, (rpwm ^ BIT_RPWM_TOGGLE) &
-		    BIT_RPWM_TOGGLE);
-
-	if (on == (RD1(sc, REG_CR) != 0xea))
-		return EALREADY;
-
-	return rtwce_run_pwr_seq(sc,
-	    on ? card_enable_flow_8821c : card_disable_flow_8821c);
-}
-
-static int
-rtwce_power_on(struct rtwce_softc *sc)
-{
-	uint32_t v;
-	int error;
-
-	rtwce_pre_system_cfg(sc);
-	error = rtwce_power_switch(sc, true);
-	if (error == EALREADY) {
-		(void)rtwce_power_switch(sc, false);
-		rtwce_pre_system_cfg(sc);
-		error = rtwce_power_switch(sc, true);
+	for (i = 0; i < RX_COUNT; i++) {
+		bd[i].buf_size = htole16(RX_BUFSIZE);
+		bd[i].pkt_size = 0;
+		bd[i].dma = htole32(rxpa + PAGE_SIZE + i * RX_STRIDE);
 	}
-	if (error)
-		return error;
+	sc->sc_rxnext = 0;
+	bus_dmamap_sync(sc->sc_dmat, sc->sc_rxdma.map, 0, RX_DMA_SIZE,
+	    BUS_DMASYNC_PREREAD | BUS_DMASYNC_PREWRITE);
 
-	SET4(sc, REG_CPU_DMEM_CON, BIT_WL_PLATFORM_RST | BIT_DDMA_EN);
-	WR1(sc, REG_SYS_FUNC_EN + 1,
-	    RD1(sc, REG_SYS_FUNC_EN + 1) | RTWCE_SYS_FUNC_EN);
-	WR1(sc, REG_CR_EXT + 3, (RD1(sc, REG_CR_EXT + 3) & 0xf0) | 0x0c);
-
-	/* Firmware will be loaded by the driver, not from flash. */
-	v = RD4(sc, REG_MCUFW_CTRL);
-	if (v & BIT_BOOT_FSPI_EN) {
-		WR4(sc, REG_MCUFW_CTRL, v & ~BIT_BOOT_FSPI_EN);
-		CLR4(sc, REG_GPIO_MUXCFG, BIT_FSPI_EN);
+	rtwce_ring_setup(sc);
+	for (q = 0; q < RTWCE_NTXQ; q++) {
+		sc->sc_txq[q].cur = sc->sc_txq[q].done = 0;
+		WR2(sc, rtwce_txreg[q].num, TX_COUNT);
+		WR4(sc, rtwce_txreg[q].desa,
+		    sc->sc_txq[q].dma.map->dm_segs[0].ds_addr);
 	}
-	return 0;
-}
-
-static int
-rtwce_read_physical_efuse(struct rtwce_softc *sc, uint8_t *map)
-{
-	uint32_t ctl, addr;
-	int i;
-
-	/* Select the Wi-Fi bank and turn off the 2.5V LDO. */
-	CLR4(sc, REG_LDO_EFUSE_CTRL, BIT_MASK_EFUSE_BANK_SEL);
-	WR1(sc, REG_LDO_EFUSE_CTRL + 3,
-	    RD1(sc, REG_LDO_EFUSE_CTRL + 3) & ~BIT(7));
-
-	ctl = RD4(sc, REG_EFUSE_CTRL);
-	for (addr = 0; addr < RTWCE_EFUSE_SIZE; addr++) {
-		ctl &= ~(BIT_MASK_EF_DATA | BITS_EF_ADDR);
-		ctl |= (addr & BIT_MASK_EF_ADDR) << BIT_SHIFT_EF_ADDR;
-		WR4(sc, REG_EFUSE_CTRL, ctl & ~BIT_EF_FLAG);
-
-		for (i = 0; i < 100000; i++) {
-			delay(1);
-			ctl = RD4(sc, REG_EFUSE_CTRL);
-			if (ctl & BIT_EF_FLAG)
-				break;
-		}
-		if ((ctl & BIT_EF_FLAG) == 0)
-			return ETIMEDOUT;
-		map[addr] = ctl & BIT_MASK_EF_DATA;
-	}
-	return 0;
-}
-
-/* Expand the block-compressed eFuse into the logical map. */
-static int
-rtwce_parse_efuse(const uint8_t *phy, uint8_t *log)
-{
-	const u_int end = RTWCE_EFUSE_SIZE - RTWCE_EFUSE_PROTECT;
-	u_int p = 0, l, blk, words, i;
-	uint8_t h1, h2;
-
-	memset(log, 0xff, RTWCE_EFUSE_SIZE);
-	while (p < end) {
-		h1 = phy[p];
-		h2 = phy[p + 1];
-		if (h1 == 0xff || ((h1 & 0x1f) == 0x0f && h2 == 0xff))
-			break;
-
-		if ((h1 & 0x1f) == 0x0f) {
-			blk = ((h2 & 0xf0) >> 1) | ((h1 >> 5) & 0x07);
-			words = h2 & 0x0f;
-			p += 2;
-		} else {
-			blk = (h1 & 0xf0) >> 4;
-			words = h1 & 0x0f;
-			p += 1;
-		}
-
-		for (i = 0; i < 4; i++) {
-			if (words & BIT(i))	/* bit set: not written */
-				continue;
-			l = (blk << 3) + (i << 1);
-			if (p + 2 > end || l + 2 > RTWCE_EFUSE_SIZE)
-				return EINVAL;
-			log[l] = phy[p];
-			log[l + 1] = phy[p + 1];
-			p += 2;
-		}
-	}
-	return 0;
-}
-
-static int
-rtwce_read_mac(struct rtwce_softc *sc, uint8_t *mac)
-{
-	uint8_t *phy, *log;
-	int error;
-
-	phy = kmem_alloc(RTWCE_EFUSE_SIZE, KM_SLEEP);
-	log = kmem_alloc(RTWCE_EFUSE_SIZE, KM_SLEEP);
-
-	error = rtwce_read_physical_efuse(sc, phy);
-	if (error == 0)
-		error = rtwce_parse_efuse(phy, log);
-	if (error == 0)
-	{
-		memcpy(mac, log + RTWCE_EFUSE_MAC, ETHER_ADDR_LEN);
-		sc->sc_xtal = log[0xb9] & 0x3f;
-		sc->sc_rfe = log[0xca] & 0x1f;
-		sc->sc_pkg = (log[0xca] & BIT(5)) ? 1 : 0;
-	}
-
-	kmem_free(log, RTWCE_EFUSE_SIZE);
-	kmem_free(phy, RTWCE_EFUSE_SIZE);
-	return error;
-}
-
-/* Wait until (register & mask) == want. */
-int
-rtwce_wait(struct rtwce_softc *sc, uint32_t reg, uint32_t mask, uint32_t want,
-    int usec)
-{
-	for (; usec > 0; usec -= 10) {
-		if ((RD4(sc, reg) & mask) == want)
-			return 0;
-		delay(10);
-	}
-	return ETIMEDOUT;
-}
-
-static int
-rtwce_dma_alloc(struct rtwce_softc *sc)
-{
-	void *kva;
-	int error, nsegs;
-
-	error = bus_dmamem_alloc(sc->sc_dmat, RTWCE_DMA_SIZE, PAGE_SIZE, 0,
-	    &sc->sc_seg, 1, &nsegs, BUS_DMA_WAITOK);
-	if (error)
-		return error;
-	error = bus_dmamem_map(sc->sc_dmat, &sc->sc_seg, nsegs,
-	    RTWCE_DMA_SIZE, &kva, BUS_DMA_WAITOK | BUS_DMA_COHERENT);
-	if (error)
-		goto free;
-	error = bus_dmamap_create(sc->sc_dmat, RTWCE_DMA_SIZE, 1,
-	    RTWCE_DMA_SIZE, 0, BUS_DMA_WAITOK, &sc->sc_map);
-	if (error)
-		goto unmap;
-	error = bus_dmamap_load(sc->sc_dmat, sc->sc_map, kva, RTWCE_DMA_SIZE,
-	    NULL, BUS_DMA_WAITOK);
-	if (error)
-		goto destroy;
-
-	sc->sc_dma = kva;
-	memset(sc->sc_dma, 0, RTWCE_DMA_SIZE);
-	return 0;
-
-destroy:
-	bus_dmamap_destroy(sc->sc_dmat, sc->sc_map);
-unmap:
-	bus_dmamem_unmap(sc->sc_dmat, kva, RTWCE_DMA_SIZE);
-free:
-	bus_dmamem_free(sc->sc_dmat, &sc->sc_seg, 1);
-	return error;
-}
-
-static void
-rtwce_dma_free(struct rtwce_softc *sc)
-{
-	bus_dmamap_unload(sc->sc_dmat, sc->sc_map);
-	bus_dmamap_destroy(sc->sc_dmat, sc->sc_map);
-	bus_dmamem_unmap(sc->sc_dmat, sc->sc_dma, RTWCE_DMA_SIZE);
-	bus_dmamem_free(sc->sc_dmat, &sc->sc_seg, 1);
+	WR2(sc, RTK_PCI_RXBD_NUM, RX_COUNT);
+	WR4(sc, RTK_PCI_RXBD_DESA, rxpa);
+	WR4(sc, RTK_PCI_RWPTR_CLR, 0xffffffff);
+	SET4(sc, 0x300, BIT(15) | BIT(20));	/* reset DMA */
 }
 
 /*
- * Mask interrupts and point every queue at our own memory.  Addresses left
- * behind by another OS must not survive.
+ * Transmit one 802.11 frame.  The mbuf is copied, and always freed by
+ * this function.
  */
-void
-rtwce_ring_setup(struct rtwce_softc *sc)
-{
-	static const struct {
-		uint16_t desa, num;
-	} idle[] = {
-		{ 0x1320, 0x1328 },	/* H2C */
-		{ 0x310, 0x380 },	/* management */
-		{ 0x330, 0x38a },	/* BK */
-		{ 0x328, 0x388 },	/* BE */
-		{ 0x320, 0x386 },	/* VI */
-		{ 0x318, 0x384 },	/* VO */
-		{ 0x340, 0x38c },	/* high */
-		{ 0x338, 0x382 },	/* RX */
-	};
-	const uint32_t base = sc->sc_map->dm_segs[0].ds_addr;
-	u_int i;
-
-	WR4(sc, RTK_PCI_HIMR0, 0);
-	WR4(sc, RTK_PCI_HIMR1, 0);
-	WR4(sc, RTK_PCI_HIMR3, 0);
-
-	WR1(sc, RTK_PCI_CTRL + 3, RD1(sc, RTK_PCI_CTRL + 3) | 0xf7);
-	WR4(sc, RTK_PCI_TXBD_DESA_BCNQ, base + RTWCE_DMA_BCNQ);
-	for (i = 0; i < __arraycount(idle); i++) {
-		WR2(sc, idle[i].num, 1);
-		WR4(sc, idle[i].desa, base + RTWCE_DMA_IDLE);
-	}
-	WR4(sc, RTK_PCI_TXBD_RWPTR_CLR, 0xffffffff);
-	SET4(sc, RTK_PCI_TXBD_H2CQ_CSR,
-	    BIT_CLR_H2CQ_HOST_IDX | BIT_CLR_H2CQ_HW_IDX);
-	SET4(sc, RTK_PCI_CTRL, BIT_RST_TRXDMA_INTF | BIT_RX_TAG_EN);
-}
-
-/* Send one chunk to the chip's TX buffer through the beacon queue. */
 static int
-rtwce_write_rsvd_page(struct rtwce_softc *sc, const uint8_t *data, u_int len)
+rtwce_tx(struct rtwce_softc *sc, struct mbuf *m, struct ieee80211_node *ni)
 {
-	uint8_t * const buf = sc->sc_dma + RTWCE_DMA_BUF;
-	struct rtwce_txbd * const bd = (void *)(sc->sc_dma + RTWCE_DMA_BCNQ);
-	uint32_t * const desc = (void *)buf;
-	const uint32_t pa = sc->sc_map->dm_segs[0].ds_addr + RTWCE_DMA_BUF;
-	uint8_t bcn, cr, txq;
-	int error;
+	struct ieee80211com *ic = &sc->sc_ic;
+	struct ieee80211_frame *wh = mtod(m, struct ieee80211_frame *);
+	const bool mgmt = (wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK) !=
+	    IEEE80211_FC0_TYPE_DATA;
+	const bool mcast = IEEE80211_IS_MULTICAST(wh->i_addr1);
+	const u_int q = mgmt ? RTWCE_TXQ_MGMT : RTWCE_TXQ_DATA;
+	struct rtwce_txq *txq = &sc->sc_txq[q];
+	struct rtwce_txbd *bd;
+	uint32_t *desc, pa;
+	uint8_t *buf;
+	u_int rate, rateid, len, i;
+	bool eapol = false;
 
-	/* TX descriptor, then the data. */
-	memset(desc, 0, RTWCE_TXDESC_SIZE);
-	desc[0] = htole32(len | (RTWCE_TXDESC_SIZE << 16) |
-	    (len > 4 && (data[4] & 1) ? BIT(24) : 0) |		/* multicast */
-	    BIT(26) |				/* last segment */
-	    BIT(31));				/* no sequence by queue */
-	desc[1] = htole32((RTWCE_QSEL_BEACON << 8) | (RTWCE_RATEID_G << 16));
-	desc[3] = htole32(BIT(8) | BIT(10));	/* fixed rate, no fallback */
-	desc[4] = htole32(RTWCE_RATE_6M);
+	i = txq->cur;
+	if ((i + 1) % TX_COUNT == txq->done)
+		goto drop;
+
+	if (!mgmt) {
+		/* EAPOL frames matter too much to send fast. */
+		uint8_t llc[8];
+		const u_int hlen = sizeof(struct ieee80211_frame);
+
+		if (m->m_pkthdr.len >= (int)(hlen + sizeof(llc))) {
+			m_copydata(m, hlen, sizeof(llc), llc);
+			eapol = llc[6] == 0x88 && llc[7] == 0x8e;
+		}
+	}
+	if (wh->i_fc[1] & IEEE80211_FC1_WEP) {
+		if (ieee80211_crypto_encap(ic, ni, m) == NULL)
+			goto drop;
+		wh = mtod(m, struct ieee80211_frame *);
+	}
+	len = m->m_pkthdr.len;
+	if (len > TX_STRIDE - TX_DESC_SIZE)
+		goto drop;
+
+	if (mgmt || mcast || eapol) {
+		rate = mgmt ? RATE_1M : RATE_6M;
+		rateid = mgmt ? RATEID_B : RATEID_G;
+	} else {
+		rate = RATE_24M;
+		rateid = RATEID_G;
+	}
+
+	buf = txq->dma.kva + PAGE_SIZE + i * TX_STRIDE;
+	pa = txq->dma.map->dm_segs[0].ds_addr + PAGE_SIZE + i * TX_STRIDE;
+	desc = (void *)buf;
+	memset(desc, 0, TX_DESC_SIZE);
+	desc[0] = htole32(len | (TX_DESC_SIZE << 16) |
+	    (mcast ? BIT(24) : 0) | BIT(26) | BIT(31));
+	desc[1] = htole32((rtwce_txreg[q].qsel << 8) | (rateid << 16));
+	/* Fixed rate.  Unicast data may fall back to lower ones. */
+	desc[3] = htole32(BIT(8) | (mgmt || mcast || eapol ? BIT(10) : 0));
+	desc[4] = htole32(rate);
 	desc[8] = htole32(BIT(15));		/* hardware sequence number */
-	memcpy(buf + RTWCE_TXDESC_SIZE, data, len);
+	m_copydata(m, 0, len, buf + TX_DESC_SIZE);
+	m_freem(m);
 
-	bd[0].buf_size = htole16(RTWCE_TXDESC_SIZE);
-	bd[0].psb_len = htole16(((len + RTWCE_TXDESC_SIZE - 1) / 128 + 1) |
-	    BIT(15));				/* owned by the chip */
+	bd = (void *)(txq->dma.kva + i * 16);
+	bd[0].buf_size = htole16(TX_DESC_SIZE);
+	bd[0].psb_len = htole16((len + TX_DESC_SIZE - 1) / 128 + 1);
 	bd[0].dma = htole32(pa);
 	bd[1].buf_size = htole16(len);
 	bd[1].psb_len = 0;
-	bd[1].dma = htole32(pa + RTWCE_TXDESC_SIZE);
-
-	bus_dmamap_sync(sc->sc_dmat, sc->sc_map, 0, RTWCE_DMA_SIZE,
+	bd[1].dma = htole32(pa + TX_DESC_SIZE);
+	bus_dmamap_sync(sc->sc_dmat, txq->dma.map, 0, TX_DMA_SIZE,
 	    BUS_DMASYNC_PREWRITE);
 
-	/* Page 0, and clear the "beacon valid" flag. */
-	WR2(sc, REG_FIFOPAGE_CTRL_2, BIT_BCN_VALID_V1);
-	cr = RD1(sc, REG_CR + 1);
-	WR1(sc, REG_CR + 1, cr | (BIT_ENSWBCN >> 8));
-	bcn = RD1(sc, REG_BCN_CTRL);
-	WR1(sc, REG_BCN_CTRL,
-	    (bcn & ~BIT_EN_BCN_FUNCTION) | BIT_DIS_TSF_UDT);
-	txq = RD1(sc, REG_FWHW_TXQ_CTRL + 2);
-	WR1(sc, REG_FWHW_TXQ_CTRL + 2, txq & ~(BIT_EN_BCNQ_DL >> 16));
+	txq->cur = (i + 1) % TX_COUNT;
+	WR2(sc, rtwce_txreg[q].idx, txq->cur);
+	return 0;
 
-	/* Start the transfer. */
-	WR1(sc, RTK_PCI_TXBD_BCN_WORK,
-	    RD1(sc, RTK_PCI_TXBD_BCN_WORK) | BIT_PCI_BCNQ_FLAG);
-	error = rtwce_wait(sc, REG_FIFOPAGE_CTRL_2, BIT_BCN_VALID_V1,
-	    BIT_BCN_VALID_V1, 100000);
-
-	bus_dmamap_sync(sc->sc_dmat, sc->sc_map, 0, RTWCE_DMA_SIZE,
-	    BUS_DMASYNC_POSTWRITE);
-
-	WR2(sc, REG_FIFOPAGE_CTRL_2, BIT_BCN_VALID_V1);
-	WR1(sc, REG_BCN_CTRL, bcn);
-	WR1(sc, REG_FWHW_TXQ_CTRL + 2, txq);
-	WR1(sc, REG_CR + 1, cr);
-
-	if (error)
-		aprint_error_dev(sc->sc_dev, "DMA to the chip timed out\n");
-	return error;
+drop:
+	m_freem(m);
+	return ENOBUFS;
 }
 
-/* Copy one firmware section to the chip's memory and verify it. */
-static int
-rtwce_load_section(struct rtwce_softc *sc, const uint8_t *data, uint32_t dst,
-    uint32_t len)
+static bool
+rtwce_tx_full(struct rtwce_softc *sc)
 {
-	uint32_t off, n, ctrl;
-	uint8_t v, ok;
-	int error;
+	u_int q;
 
-	SET4(sc, REG_DDMA_CH0CTRL, BIT_DDMACH0_RESET_CHKSUM_STS);
+	for (q = 0; q < RTWCE_NTXQ; q++)
+		if ((sc->sc_txq[q].cur + 2) % TX_COUNT == sc->sc_txq[q].done ||
+		    (sc->sc_txq[q].cur + 1) % TX_COUNT == sc->sc_txq[q].done)
+			return true;
+	return false;
+}
 
-	for (off = 0; off < len; off += n) {
-		n = uimin(len - off, RTWCE_FW_CHUNK);
-		error = rtwce_write_rsvd_page(sc, data + off, n);
-		if (error)
-			return error;
+static void
+rtwce_tx_done(struct rtwce_softc *sc)
+{
+	struct ifnet *ifp = &sc->sc_ec.ec_if;
+	bool busy = false;
+	u_int q;
 
-		/* The chip's own DMA engine moves it to its final place. */
-		error = rtwce_wait(sc, REG_DDMA_CH0CTRL, BIT_DDMACH0_OWN, 0,
-		    10000);
-		if (error)
-			return error;
-		ctrl = BIT_DDMACH0_CHKSUM_EN | BIT_DDMACH0_OWN |
-		    (n & BIT_MASK_DDMACH0_DLEN);
-		if (off != 0)
-			ctrl |= BIT_DDMACH0_CHKSUM_CONT;
-		WR4(sc, REG_DDMA_CH0SA, RTWCE_OCP_TXBUF + RTWCE_TXDESC_SIZE);
-		WR4(sc, REG_DDMA_CH0DA, dst + off);
-		WR4(sc, REG_DDMA_CH0CTRL, ctrl);
-		error = rtwce_wait(sc, REG_DDMA_CH0CTRL, BIT_DDMACH0_OWN, 0,
-		    10000);
-		if (error) {
-			aprint_error_dev(sc->sc_dev,
-			    "chip memory copy timed out\n");
-			return error;
+	for (q = 0; q < RTWCE_NTXQ; q++) {
+		struct rtwce_txq *txq = &sc->sc_txq[q];
+		const u_int hw = (RD4(sc, rtwce_txreg[q].idx) >> 16) & 0xfff;
+
+		while (hw < TX_COUNT && txq->done != hw) {
+			txq->done = (txq->done + 1) % TX_COUNT;
+			if_statinc(ifp, if_opackets);
+		}
+		if (txq->done != txq->cur)
+			busy = true;
+	}
+	if (!busy)
+		sc->sc_tx_timer = 0;
+	if (!rtwce_tx_full(sc))
+		ifp->if_flags &= ~IFF_OACTIVE;
+}
+
+static void
+rtwce_start(struct ifnet *ifp)
+{
+	struct rtwce_softc *sc = ifp->if_softc;
+	struct ieee80211com *ic = &sc->sc_ic;
+	struct ieee80211_node *ni;
+	struct ether_header *eh;
+	struct mbuf *m;
+
+	if ((ifp->if_flags & (IFF_RUNNING | IFF_OACTIVE)) != IFF_RUNNING)
+		return;
+
+	for (;;) {
+		if (rtwce_tx_full(sc)) {
+			ifp->if_flags |= IFF_OACTIVE;
+			break;
+		}
+		IF_DEQUEUE(&ic->ic_mgtq, m);
+		if (m != NULL) {
+			ni = M_GETCTX(m, struct ieee80211_node *);
+			M_CLEARCTX(m);
+		} else {
+			if (ic->ic_state != IEEE80211_S_RUN)
+				break;
+			IFQ_DEQUEUE(&ifp->if_snd, m);
+			if (m == NULL)
+				break;
+			if (m->m_len < (int)sizeof(*eh) &&
+			    (m = m_pullup(m, sizeof(*eh))) == NULL) {
+				if_statinc(ifp, if_oerrors);
+				continue;
+			}
+			eh = mtod(m, struct ether_header *);
+			ni = ieee80211_find_txnode(ic, eh->ether_dhost);
+			if (ni == NULL) {
+				m_freem(m);
+				if_statinc(ifp, if_oerrors);
+				continue;
+			}
+			bpf_mtap(ifp, m, BPF_D_OUT);
+			if ((m = ieee80211_encap(ic, m, ni)) == NULL) {
+				ieee80211_free_node(ni);
+				if_statinc(ifp, if_oerrors);
+				continue;
+			}
+		}
+		bpf_mtap3(ic->ic_rawbpf, m, BPF_D_OUT);
+		if (rtwce_tx(sc, m, ni) != 0)
+			if_statinc(ifp, if_oerrors);
+		else {
+			sc->sc_tx_timer = 5;
+			ifp->if_timer = 1;
+		}
+		if (ni != NULL)
+			ieee80211_free_node(ni);
+	}
+}
+
+static void
+rtwce_watchdog(struct ifnet *ifp)
+{
+	struct rtwce_softc *sc = ifp->if_softc;
+
+	ifp->if_timer = 0;
+	if (sc->sc_tx_timer > 0) {
+		if (--sc->sc_tx_timer == 0) {
+			aprint_error_dev(sc->sc_dev, "transmit timeout\n");
+			if_statinc(ifp, if_oerrors);
+		} else
+			ifp->if_timer = 1;
+	}
+	ieee80211_watchdog(&sc->sc_ic);
+}
+
+/* Pass one received frame to net80211. */
+static void
+rtwce_rx_frame(struct rtwce_softc *sc, const uint8_t *p)
+{
+	struct ieee80211com *ic = &sc->sc_ic;
+	struct ifnet *ifp = &sc->sc_ec.ec_if;
+	const uint32_t w0 = le32dec(p), w2 = le32dec(p + 8);
+	const u_int len = w0 & 0x3fff;
+	const u_int info = ((w0 >> 16) & 0xf) * 8, shift = (w0 >> 24) & 3;
+	const u_int off = RX_DESC_SIZE + info + shift;
+	struct ieee80211_node *ni;
+	struct mbuf *m;
+	int rssi = 0;
+
+	if (w2 & BIT(28))			/* message from firmware */
+		return;
+	/* CRC or ICV error, or a length we can't use. */
+	if ((w0 & (BIT(14) | BIT(15))) != 0 ||
+	    len < sizeof(struct ieee80211_frame_min) + IEEE80211_CRC_LEN ||
+	    len > MCLBYTES || off + len > RX_BUFSIZE) {
+		if_statinc(ifp, if_ierrors);
+		return;
+	}
+	if ((w0 & BIT(26)) && info >= 4)	/* PHY status: power */
+		rssi = imax(0, imin(100, p[RX_DESC_SIZE + shift + 1] - 10));
+
+	MGETHDR(m, M_DONTWAIT, MT_DATA);
+	if (m == NULL)
+		return;
+	if (len > MHLEN) {
+		MCLGET(m, M_DONTWAIT);
+		if (!(m->m_flags & M_EXT)) {
+			m_freem(m);
+			return;
 		}
 	}
+	m->m_pkthdr.len = m->m_len = len - IEEE80211_CRC_LEN;
+	memcpy(mtod(m, void *), p + off, m->m_len);
+	m_set_rcvif(m, ifp);
 
-	ok = dst < RTWCE_OCP_DMEM ?
-	    BIT_IMEM_DW_OK | BIT_IMEM_CHKSUM_OK :
-	    BIT_DMEM_DW_OK | BIT_DMEM_CHKSUM_OK;
-	v = RD1(sc, REG_MCUFW_CTRL);
-	if (RD4(sc, REG_DDMA_CH0CTRL) & BIT_DDMACH0_CHKSUM_STS) {
-		aprint_error_dev(sc->sc_dev,
-		    "bad firmware checksum at 0x%x\n", dst);
-		return EIO;
+	ni = ieee80211_find_rxnode(ic, mtod(m, struct ieee80211_frame_min *));
+	ieee80211_input(ic, m, ni, rssi, 0);
+	ieee80211_free_node(ni);
+}
+
+static void
+rtwce_rx(struct rtwce_softc *sc)
+{
+	struct rtwce_rxbd *bd = (void *)sc->sc_rxdma.kva;
+	const u_int hw = (RD4(sc, RTK_PCI_RXBD_IDX) >> 16) & 0xfff;
+
+	if (hw >= RX_COUNT)
+		return;
+	bus_dmamap_sync(sc->sc_dmat, sc->sc_rxdma.map, 0, RX_DMA_SIZE,
+	    BUS_DMASYNC_POSTREAD | BUS_DMASYNC_POSTWRITE);
+	while (sc->sc_running && sc->sc_rxnext != hw) {
+		const u_int i = sc->sc_rxnext;
+
+		rtwce_rx_frame(sc,
+		    sc->sc_rxdma.kva + PAGE_SIZE + i * RX_STRIDE);
+		bd[i].buf_size = htole16(RX_BUFSIZE);
+		bd[i].pkt_size = 0;
+		sc->sc_rxnext = (i + 1) % RX_COUNT;
 	}
-	WR1(sc, REG_MCUFW_CTRL, v | ok);
-	return 0;
+	bus_dmamap_sync(sc->sc_dmat, sc->sc_rxdma.map, 0, RX_DMA_SIZE,
+	    BUS_DMASYNC_PREREAD | BUS_DMASYNC_PREWRITE);
+	WR2(sc, RTK_PCI_RXBD_IDX, sc->sc_rxnext);
 }
 
 static int
-rtwce_ltecoex_ready(struct rtwce_softc *sc)
+rtwce_intr(void *arg)
 {
-	return rtwce_wait(sc, LTECOEX_ACCESS_CTRL, LTECOEX_READY,
-	    LTECOEX_READY, 10000);
+	struct rtwce_softc *sc = arg;
+	uint32_t status;
+
+	if (!sc->sc_running)
+		return 0;
+	status = RD4(sc, RTK_PCI_HISR0);
+	if (status == 0xffffffff || (status & RTWCE_IMR) == 0)
+		return 0;
+
+	WR4(sc, RTK_PCI_HIMR0, 0);
+	WR4(sc, RTK_PCI_HISR0, status);
+	softint_schedule(sc->sc_sih);
+	return 1;
 }
 
-/* Download the image and start the chip's CPU.  Follows mac.c. */
-static int
-rtwce_load_firmware(struct rtwce_softc *sc, const uint8_t *fw, size_t size)
+static void
+rtwce_softintr(void *arg)
 {
-	uint32_t dmem, imem, emem, ltecoex, rqpn;
-	uint16_t page1, v16;
-	uint8_t pqmap, cr, bcn;
+	struct rtwce_softc *sc = arg;
+	int s;
+
+	s = splnet();
+	if (sc->sc_running) {
+		rtwce_rx(sc);
+		rtwce_tx_done(sc);
+		rtwce_start(&sc->sc_ec.ec_if);
+	}
+	if (sc->sc_running)
+		WR4(sc, RTK_PCI_HIMR0, RTWCE_IMR);
+	splx(s);
+}
+
+static void
+rtwce_next_scan(void *arg)
+{
+	struct rtwce_softc *sc = arg;
+	int s;
+
+	s = splnet();
+	if (sc->sc_running && sc->sc_ic.ic_state == IEEE80211_S_SCAN)
+		ieee80211_next_scan(&sc->sc_ic);
+	splx(s);
+}
+
+static void
+rtwce_set_addr(struct rtwce_softc *sc, uint32_t reg, const uint8_t *addr)
+{
+	u_int i;
+
+	for (i = 0; i < IEEE80211_ADDR_LEN; i++)
+		WR1(sc, reg + i, addr[i]);
+}
+
+static void
+rtwce_set_link(struct rtwce_softc *sc, const uint8_t *bssid, u_int aid)
+{
+	static const uint8_t none[IEEE80211_ADDR_LEN];
+
+	rtwce_set_addr(sc, 0x618, bssid ? bssid : none);	/* BSSID */
+	/* Network type: station with link, or none. */
+	WR4(sc, REG_CR, (RD4(sc, REG_CR) & ~0x30000U) |
+	    (bssid ? 0x20000 : 0));
+	WR4(sc, 0x6a8, (RD4(sc, 0x6a8) & ~0x7ffU) | (aid & 0x7ff));
+}
+
+static int
+rtwce_newstate(struct ieee80211com *ic, enum ieee80211_state nstate, int arg)
+{
+	struct rtwce_softc *sc = ic->ic_ifp->if_softc;
+	int s;
+
+	s = splnet();
+	callout_stop(&sc->sc_scan_to);
+
+	if (sc->sc_running && nstate != IEEE80211_S_INIT) {
+		const u_int chan = ieee80211_chan2ieee(ic, ic->ic_curchan);
+
+		if (chan >= 1 && chan <= 11 && nstate != IEEE80211_S_ASSOC)
+			rtwce_set_channel(sc, chan);
+
+		switch (nstate) {
+		case IEEE80211_S_SCAN:
+			rtwce_set_link(sc, NULL, 0);
+			callout_schedule(&sc->sc_scan_to, mstohz(200));
+			break;
+		case IEEE80211_S_AUTH:
+		case IEEE80211_S_ASSOC:
+			rtwce_set_link(sc, ic->ic_bss->ni_bssid, 0);
+			break;
+		case IEEE80211_S_RUN:
+			rtwce_set_link(sc, ic->ic_bss->ni_bssid,
+			    ic->ic_bss->ni_associd);
+			break;
+		default:
+			break;
+		}
+	}
+	splx(s);
+
+	return sc->sc_newstate(ic, nstate, arg);
+}
+
+static int
+rtwce_init(struct ifnet *ifp)
+{
+	struct rtwce_softc *sc = ifp->if_softc;
+	struct ieee80211com *ic = &sc->sc_ic;
 	int error;
 
-	if (size < RTWCE_FW_HDR_SIZE)
-		return EINVAL;
-	dmem = le32dec(fw + 0x24);
-	imem = le32dec(fw + 0x30);
-	emem = (fw[0x18] & BIT(4)) ? le32dec(fw + 0x34) : 0;
-	if (dmem > size || imem > size || emem > size)
-		return EINVAL;
-	dmem += RTWCE_FW_CHKSUM_SIZE;
-	imem += RTWCE_FW_CHKSUM_SIZE;
-	if (emem)
-		emem += RTWCE_FW_CHKSUM_SIZE;
-	if (size != RTWCE_FW_HDR_SIZE + (size_t)dmem + imem + emem)
-		return EINVAL;
+	rtwce_stop(ifp, 0);
 
-	/* Keep the Bluetooth coexistence setting across the CPU restart. */
-	error = rtwce_ltecoex_ready(sc);
-	if (error)
-		return error;
-	WR4(sc, LTECOEX_ACCESS_CTRL, 0x800f0038);
-	ltecoex = RD4(sc, LTECOEX_READ_DATA);
-
-	/* Stop the chip's CPU. */
-	WR1(sc, REG_SYS_FUNC_EN + 1,
-	    RD1(sc, REG_SYS_FUNC_EN + 1) & ~BIT_FEN_CPUEN);
-	WR1(sc, REG_RSV_CTRL + 1,
-	    RD1(sc, REG_RSV_CTRL + 1) & ~BIT_WLMCU_IOIF);
-
-	/* Only the high priority queue is used; save what we change. */
-	pqmap = RD1(sc, REG_TXDMA_PQ_MAP + 1);
-	WR1(sc, REG_TXDMA_PQ_MAP + 1, 3 << 6);
-	cr = RD1(sc, REG_CR);
-	WR1(sc, REG_CR, BIT_HCI_TXDMA_EN | BIT_TXDMA_EN);
-	WR4(sc, REG_H2CQ_CSR, BIT_H2CQ_FULL);
-	page1 = RD2(sc, REG_FIFOPAGE_INFO_1);
-	rqpn = RD4(sc, REG_RQPN_CTRL_2) | BIT_LD_RQPN;
-	WR2(sc, REG_FIFOPAGE_INFO_1, 0x200);
-	WR4(sc, REG_RQPN_CTRL_2, rqpn);
-	bcn = RD1(sc, REG_BCN_CTRL);
-	WR1(sc, REG_BCN_CTRL,
-	    (bcn & ~BIT_EN_BCN_FUNCTION) | BIT_DIS_TSF_UDT);
-
-	/* Reset the CPU's platform. */
-	WR1(sc, REG_CPU_DMEM_CON + 2,
-	    RD1(sc, REG_CPU_DMEM_CON + 2) & ~(BIT_WL_PLATFORM_RST >> 16));
-	WR1(sc, REG_SYS_CLK_CTRL + 1,
-	    RD1(sc, REG_SYS_CLK_CTRL + 1) & ~(BIT_CPU_CLK_EN >> 8));
-	WR1(sc, REG_CPU_DMEM_CON + 2,
-	    RD1(sc, REG_CPU_DMEM_CON + 2) | (BIT_WL_PLATFORM_RST >> 16));
-	WR1(sc, REG_SYS_CLK_CTRL + 1,
-	    RD1(sc, REG_SYS_CLK_CTRL + 1) | (BIT_CPU_CLK_EN >> 8));
-
-	v16 = RD2(sc, REG_MCUFW_CTRL) & 0x3800;
-	WR2(sc, REG_MCUFW_CTRL, v16 | BIT_MCUFWDL_EN);
-
-	error = rtwce_load_section(sc, fw + RTWCE_FW_HDR_SIZE,
-	    le32dec(fw + 0x20) & ~BIT(31), dmem);
-	if (error == 0)
-		error = rtwce_load_section(sc, fw + RTWCE_FW_HDR_SIZE + dmem,
-		    le32dec(fw + 0x3c) & ~BIT(31), imem);
-	if (error == 0 && emem != 0)
-		error = rtwce_load_section(sc,
-		    fw + RTWCE_FW_HDR_SIZE + dmem + imem,
-		    le32dec(fw + 0x38) & ~BIT(31), emem);
-	if (error)
-		goto fail;
-
-	WR1(sc, REG_TXDMA_PQ_MAP + 1, pqmap);
-	WR1(sc, REG_CR, cr);
-	WR4(sc, REG_H2CQ_CSR, BIT_H2CQ_FULL);
-	WR2(sc, REG_FIFOPAGE_INFO_1, page1);
-	WR4(sc, REG_RQPN_CTRL_2, rqpn);
-	WR1(sc, REG_BCN_CTRL, bcn);
-
-	WR4(sc, REG_TXDMA_STATUS, BTI_PAGE_OVF);
-	v16 = RD2(sc, REG_MCUFW_CTRL);
-	if ((v16 & BIT_CHECK_SUM_OK) != BIT_CHECK_SUM_OK) {
-		error = EIO;
-		goto fail;
-	}
-	WR2(sc, REG_MCUFW_CTRL, (v16 | BIT_FW_DW_RDY) & ~BIT_MCUFWDL_EN);
-
-	/* Start the CPU. */
-	WR1(sc, REG_RSV_CTRL + 1,
-	    RD1(sc, REG_RSV_CTRL + 1) | BIT_WLMCU_IOIF);
-	WR1(sc, REG_SYS_FUNC_EN + 1,
-	    RD1(sc, REG_SYS_FUNC_EN + 1) | BIT_FEN_CPUEN);
-
-	error = rtwce_ltecoex_ready(sc);
-	if (error)
-		goto fail;
-	WR4(sc, LTECOEX_WRITE_DATA, ltecoex);
-	WR4(sc, LTECOEX_ACCESS_CTRL, 0xc00f0038);
-
-	error = rtwce_wait(sc, REG_MCUFW_CTRL, FW_READY_MASK, FW_READY,
-	    500000);
+	pci_conf_write(sc->sc_pc, sc->sc_tag, PCI_COMMAND_STATUS_REG,
+	    sc->sc_csr | PCI_COMMAND_MASTER_ENABLE);
+	rtwce_ring_setup(sc);
+	error = rtwce_power_on(sc);
 	if (error) {
-		aprint_error_dev(sc->sc_dev,
-		    "firmware did not start: ctrl 0x%x debug 0x%x\n",
-		    RD4(sc, REG_MCUFW_CTRL), RD4(sc, REG_FW_DBG7));
+		aprint_error_dev(sc->sc_dev, "power on failed: %d\n", error);
 		goto fail;
 	}
+	rtwce_ring_setup(sc);
+	error = rtwce_firmware(sc);
+	if (error)
+		goto fail;
+	rtwce_data_rings(sc);
+	error = rtwce_mac_init(sc);
+	if (error) {
+		aprint_error_dev(sc->sc_dev, "MAC setup failed\n");
+		goto fail;
+	}
+	rtwce_phy_init(sc);
+
+	IEEE80211_ADDR_COPY(ic->ic_myaddr, CLLADDR(ifp->if_sadl));
+	rtwce_set_addr(sc, 0x610, ic->ic_myaddr);
+	/* Rates for ACK and CTS replies, and retry limits. */
+	WR4(sc, REG_RRSR, (RD4(sc, REG_RRSR) & ~0xfffffU) | 0x15f);
+	WR2(sc, REG_RETRY_LIMIT, 0x3030);
+
+	sc->sc_running = true;
+	ifp->if_flags |= IFF_RUNNING;
+	ifp->if_flags &= ~IFF_OACTIVE;
+	WR4(sc, RTK_PCI_HISR0, 0xffffffff);
+	WR4(sc, RTK_PCI_HIMR0, RTWCE_IMR);
+
+	if (ic->ic_opmode == IEEE80211_M_MONITOR)
+		ieee80211_new_state(ic, IEEE80211_S_RUN, -1);
+	else if (ic->ic_roaming != IEEE80211_ROAMING_MANUAL)
+		ieee80211_new_state(ic, IEEE80211_S_SCAN, -1);
 	return 0;
 
 fail:
-	WR1(sc, REG_MCUFW_CTRL, RD1(sc, REG_MCUFW_CTRL) & ~BIT_MCUFWDL_EN);
-	WR1(sc, REG_SYS_FUNC_EN + 1,
-	    RD1(sc, REG_SYS_FUNC_EN + 1) | BIT_FEN_CPUEN);
+	pci_conf_write(sc->sc_pc, sc->sc_tag, PCI_COMMAND_STATUS_REG,
+	    sc->sc_csr);
+	(void)rtwce_power_switch(sc, false);
+	return error;
+}
+
+static void
+rtwce_stop(struct ifnet *ifp, int disable)
+{
+	struct rtwce_softc *sc = ifp->if_softc;
+	int s;
+
+	s = splnet();
+	ifp->if_timer = 0;
+	sc->sc_tx_timer = 0;
+	ifp->if_flags &= ~(IFF_RUNNING | IFF_OACTIVE);
+	callout_stop(&sc->sc_scan_to);
+	ieee80211_new_state(&sc->sc_ic, IEEE80211_S_INIT, -1);
+
+	if (sc->sc_running) {
+		sc->sc_running = false;
+		WR4(sc, RTK_PCI_HIMR0, 0);
+		WR1(sc, REG_TXPAUSE, 0xff);
+		WR1(sc, REG_CR, 0);
+		(void)rtwce_power_switch(sc, false);
+		pci_conf_write(sc->sc_pc, sc->sc_tag, PCI_COMMAND_STATUS_REG,
+		    sc->sc_csr);
+	}
+	splx(s);
+}
+
+static int
+rtwce_ioctl(struct ifnet *ifp, u_long cmd, void *data)
+{
+	struct rtwce_softc *sc = ifp->if_softc;
+	struct ieee80211com *ic = &sc->sc_ic;
+	int s, error = 0;
+
+	s = splnet();
+	switch (cmd) {
+	case SIOCSIFFLAGS:
+		if ((error = ifioctl_common(ifp, cmd, data)) != 0)
+			break;
+		switch (ifp->if_flags & (IFF_UP | IFF_RUNNING)) {
+		case IFF_UP:
+			error = rtwce_init(ifp);
+			if (error != 0)
+				ifp->if_flags &= ~IFF_UP;
+			break;
+		case IFF_RUNNING:
+			rtwce_stop(ifp, 1);
+			break;
+		}
+		break;
+	case SIOCADDMULTI:
+	case SIOCDELMULTI:
+		error = ether_ioctl(ifp, cmd, data);
+		if (error == ENETRESET)
+			error = 0;
+		break;
+	default:
+		error = ieee80211_ioctl(ic, cmd, data);
+		break;
+	}
+
+	if (error == ENETRESET) {
+		error = 0;
+		if ((ifp->if_flags & (IFF_UP | IFF_RUNNING)) ==
+		    (IFF_UP | IFF_RUNNING) &&
+		    ic->ic_roaming != IEEE80211_ROAMING_MANUAL)
+			error = rtwce_init(ifp);
+	}
+	splx(s);
 	return error;
 }
 
 static int
-rtwce_firmware(struct rtwce_softc *sc)
+rtwce_media_change(struct ifnet *ifp)
 {
-	firmware_handle_t fh;
-	uint8_t *fw;
-	size_t size;
 	int error;
 
-	error = firmware_open("if_rtwce", RTWCE_FIRMWARE, &fh);
-	if (error) {
-		aprint_error_dev(sc->sc_dev,
-		    "can't open firmware if_rtwce/%s: %d\n",
-		    RTWCE_FIRMWARE, error);
+	error = ieee80211_media_change(ifp);
+	if (error != ENETRESET)
 		return error;
+	if ((ifp->if_flags & (IFF_UP | IFF_RUNNING)) ==
+	    (IFF_UP | IFF_RUNNING))
+		return rtwce_init(ifp);
+	return 0;
+}
+
+static void
+rtwce_net_attach(struct rtwce_softc *sc)
+{
+	struct ieee80211com *ic = &sc->sc_ic;
+	struct ifnet *ifp = &sc->sc_ec.ec_if;
+	u_int i;
+
+	ic->ic_ifp = ifp;
+	ic->ic_phytype = IEEE80211_T_OFDM;
+	ic->ic_opmode = IEEE80211_M_STA;
+	ic->ic_state = IEEE80211_S_INIT;
+	ic->ic_caps = IEEE80211_C_SHPREAMBLE | IEEE80211_C_SHSLOT |
+	    IEEE80211_C_WPA | IEEE80211_C_MONITOR;
+	ic->ic_sup_rates[IEEE80211_MODE_11B] = ieee80211_std_rateset_11b;
+	ic->ic_sup_rates[IEEE80211_MODE_11G] = ieee80211_std_rateset_11g;
+	for (i = 1; i <= 11; i++) {
+		ic->ic_channels[i].ic_freq =
+		    ieee80211_ieee2mhz(i, IEEE80211_CHAN_2GHZ);
+		ic->ic_channels[i].ic_flags = IEEE80211_CHAN_CCK |
+		    IEEE80211_CHAN_OFDM | IEEE80211_CHAN_DYN |
+		    IEEE80211_CHAN_2GHZ;
 	}
-	size = firmware_get_size(fh);
-	if (size < RTWCE_FW_HDR_SIZE || size > RTWCE_FW_MAXSIZE) {
-		aprint_error_dev(sc->sc_dev, "bad firmware size %zu\n", size);
-		(void)firmware_close(fh);
-		return EINVAL;
-	}
-	fw = firmware_malloc(size);
-	error = firmware_read(fh, 0, fw, size);
-	(void)firmware_close(fh);
-	if (error == 0)
-		error = rtwce_load_firmware(sc, fw, size);
-	if (error)
-		aprint_error_dev(sc->sc_dev, "firmware load failed: %d\n",
-		    error);
-	else
-		aprint_normal_dev(sc->sc_dev,
-		    "firmware %u.%u running\n", le16dec(fw + 4), fw[6]);
-	firmware_free(fw, size);
-	return error;
+	IEEE80211_ADDR_COPY(ic->ic_myaddr, sc->sc_mac);
+
+	ifp->if_softc = sc;
+	ifp->if_flags = IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST;
+	ifp->if_init = rtwce_init;
+	ifp->if_stop = rtwce_stop;
+	ifp->if_ioctl = rtwce_ioctl;
+	ifp->if_start = rtwce_start;
+	ifp->if_watchdog = rtwce_watchdog;
+	IFQ_SET_READY(&ifp->if_snd);
+	memcpy(ifp->if_xname, device_xname(sc->sc_dev), IFNAMSIZ);
+
+	if_initialize(ifp);
+	ieee80211_ifattach(ic);
+	ifp->if_percpuq = if_percpuq_create(ifp);
+	if_register(ifp);
+
+	sc->sc_newstate = ic->ic_newstate;
+	ic->ic_newstate = rtwce_newstate;
+	ieee80211_media_init(ic, rtwce_media_change, ieee80211_media_status);
+	ieee80211_announce(ic);
+	sc->sc_attached = true;
 }
 
 static int
@@ -687,12 +687,17 @@ rtwce_attach(device_t parent, device_t self, void *aux)
 {
 	struct rtwce_softc *sc = device_private(self);
 	const struct pci_attach_args *pa = aux;
-	uint8_t mac[ETHER_ADDR_LEN];
+	char intrbuf[PCI_INTRSTR_LEN];
+	const char *intrstr;
 	pcireg_t type, csr;
 	uint32_t cfg;
+	u_int q;
 	int error;
 
 	sc->sc_dev = self;
+	sc->sc_pc = pa->pa_pc;
+	sc->sc_tag = pa->pa_tag;
+	sc->sc_dmat = pa->pa_dmat;	/* 32-bit addresses */
 	pci_aprint_devinfo(pa, NULL);
 
 	error = pci_set_powerstate(pa->pa_pc, pa->pa_tag, PCI_PMCSR_STATE_D0);
@@ -704,7 +709,7 @@ rtwce_attach(device_t parent, device_t self, void *aux)
 	csr &= ~PCI_COMMAND_MASTER_ENABLE;
 	csr |= PCI_COMMAND_MEM_ENABLE;
 	pci_conf_write(pa->pa_pc, pa->pa_tag, PCI_COMMAND_STATUS_REG, csr);
-	sc->sc_dmat = pa->pa_dmat;	/* 32-bit addresses */
+	sc->sc_csr = csr;
 
 	type = pci_mapreg_type(pa->pa_pc, pa->pa_tag, RTWCE_BAR);
 	if (pci_mapreg_map(pa, RTWCE_BAR, type, 0, &sc->sc_st, &sc->sc_sh,
@@ -712,53 +717,84 @@ rtwce_attach(device_t parent, device_t self, void *aux)
 		aprint_error_dev(self, "can't map registers\n");
 		return;
 	}
-
 	cfg = RD4(sc, REG_SYS_CFG1);
 	if (cfg == 0xffffffff) {
 		aprint_error_dev(self, "chip does not respond\n");
 		return;
 	}
 	sc->sc_cut = BIT_GET_CHIP_VER(cfg);
-	aprint_normal_dev(self, "RTL8821CE cut %c\n", 'A' + sc->sc_cut);
 
-	error = rtwce_dma_alloc(sc);
+	error = rtwce_dma_alloc(sc, &sc->sc_fwdma, RTWCE_DMA_SIZE);
+	if (error == 0)
+		error = rtwce_dma_alloc(sc, &sc->sc_rxdma, RX_DMA_SIZE);
+	for (q = 0; error == 0 && q < RTWCE_NTXQ; q++)
+		error = rtwce_dma_alloc(sc, &sc->sc_txq[q].dma, TX_DMA_SIZE);
 	if (error) {
 		aprint_error_dev(self, "can't allocate DMA memory: %d\n",
 		    error);
 		return;
 	}
-	rtwce_ring_setup(sc);
 
+	/* Read the eFuse, then power off until the interface is up. */
+	rtwce_ring_setup(sc);
 	error = rtwce_power_on(sc);
 	if (error) {
 		aprint_error_dev(self, "power on failed: %d\n", error);
-		rtwce_dma_free(sc);
 		return;
 	}
-	error = rtwce_read_mac(sc, mac);
-	if (error)
-		aprint_error_dev(self, "eFuse read failed: %d\n", error);
-	else
-		aprint_normal_dev(self, "address %s\n", ether_sprintf(mac));
-
-	/* Bus mastering only while the firmware is being sent. */
-	rtwce_ring_setup(sc);
-	pci_conf_write(pa->pa_pc, pa->pa_tag, PCI_COMMAND_STATUS_REG,
-	    csr | PCI_COMMAND_MASTER_ENABLE);
-	if (rtwce_firmware(sc) == 0)
-		rtwce_scan(sc);
-	WR1(sc, REG_CR, 0);
-	pci_conf_write(pa->pa_pc, pa->pa_tag, PCI_COMMAND_STATUS_REG, csr);
-
+	error = rtwce_read_mac(sc, sc->sc_mac);
 	(void)rtwce_power_switch(sc, false);
-	rtwce_dma_free(sc);
+	if (error) {
+		aprint_error_dev(self, "eFuse read failed: %d\n", error);
+		return;
+	}
+	aprint_normal_dev(self, "RTL8821CE cut %c, address %s\n",
+	    'A' + sc->sc_cut, ether_sprintf(sc->sc_mac));
+
+	if (pci_intr_alloc(pa, &sc->sc_pihp, NULL, 0)) {
+		aprint_error_dev(self, "can't map interrupt\n");
+		return;
+	}
+	intrstr = pci_intr_string(pa->pa_pc, sc->sc_pihp[0], intrbuf,
+	    sizeof(intrbuf));
+	callout_init(&sc->sc_scan_to, 0);
+	callout_setfunc(&sc->sc_scan_to, rtwce_next_scan, sc);
+	sc->sc_sih = softint_establish(SOFTINT_NET, rtwce_softintr, sc);
+	sc->sc_ih = pci_intr_establish_xname(pa->pa_pc, sc->sc_pihp[0],
+	    IPL_NET, rtwce_intr, sc, device_xname(self));
+	if (sc->sc_ih == NULL) {
+		aprint_error_dev(self, "can't establish interrupt\n");
+		return;
+	}
+	aprint_normal_dev(self, "interrupting at %s\n", intrstr);
+
+	rtwce_net_attach(sc);
 }
 
 static int
 rtwce_detach(device_t self, int flags)
 {
 	struct rtwce_softc *sc = device_private(self);
+	struct ifnet *ifp = &sc->sc_ec.ec_if;
+	u_int q;
 
+	if (sc->sc_attached) {
+		rtwce_stop(ifp, 1);
+		ieee80211_ifdetach(&sc->sc_ic);
+		if_detach(ifp);
+		callout_halt(&sc->sc_scan_to, NULL);
+		callout_destroy(&sc->sc_scan_to);
+	}
+	if (sc->sc_ih != NULL)
+		pci_intr_disestablish(sc->sc_pc, sc->sc_ih);
+	if (sc->sc_sih != NULL)
+		softint_disestablish(sc->sc_sih);
+	if (sc->sc_pihp != NULL)
+		pci_intr_release(sc->sc_pc, sc->sc_pihp, 1);
+	rtwce_dma_free(sc, &sc->sc_fwdma);
+	rtwce_dma_free(sc, &sc->sc_rxdma);
+	for (q = 0; q < RTWCE_NTXQ; q++)
+		rtwce_dma_free(sc, &sc->sc_txq[q].dma);
 	if (sc->sc_size != 0)
 		bus_space_unmap(sc->sc_st, sc->sc_sh, sc->sc_size);
 	return 0;
