@@ -6,7 +6,9 @@ Station mode, 802.11b/g on 2.4 GHz channels 1-11, WPA with `wpa_supplicant`.
 No 5 GHz, 802.11n or power saving.
 
 Tested on NetBSD 11.1 amd64 (cut E card, firmware 24.11) on a WPA2 network:
-DHCP, IPv6 and downloads of roughly 8-19 Mbit/s work. Longer use is untested.
+connecting, DHCP, IPv6 and installing software work on real hardware.
+Downloads reached roughly 8-19 Mbit/s in a VM with the card passed through.
+Long-term use is untested.
 
 ## Build and load
 
