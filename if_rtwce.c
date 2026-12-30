@@ -5,8 +5,8 @@
  * Copyright(c) 2018-2019  Realtek Corporation
  * NetBSD port, 2026.
  *
- * Station mode, 2.4 GHz channels 1-11, 802.11b/g, WPA with software
- * encryption.
+ * Station mode, 802.11a/b/g on channels 1-11, 36-48 and 149-165, WPA with
+ * software encryption.
  */
 
 #include <sys/cdefs.h>
@@ -186,12 +186,12 @@ rtwce_tx(struct rtwce_softc *sc, struct mbuf *m, struct ieee80211_node *ni)
 	 * For everything else the firmware picks and adapts the rate.
 	 */
 	fixed = mgmt || mcast || eapol;
-	if (mgmt) {
+	if (mgmt && sc->sc_chan <= 14) {
 		rate = RATE_1M;
 		rateid = RATEID_B;
 	} else {
 		rate = fixed ? RATE_6M : 0;
-		rateid = fixed ? RATEID_G : RATEID_BG;
+		rateid = fixed || sc->sc_chan > 14 ? RATEID_G : RATEID_BG;
 	}
 
 	buf = txq->dma.kva + PAGE_SIZE + i * TX_STRIDE;
@@ -675,7 +675,7 @@ rtwce_newstate(struct ieee80211com *ic, enum ieee80211_state nstate, int arg)
 	if (sc->sc_running && nstate != IEEE80211_S_INIT) {
 		const u_int chan = ieee80211_chan2ieee(ic, ic->ic_curchan);
 
-		if (chan >= 1 && chan <= 11 && nstate != IEEE80211_S_ASSOC)
+		if (rtwce_channel_ok(chan) && nstate != IEEE80211_S_ASSOC)
 			rtwce_set_channel(sc, chan);
 
 		switch (nstate) {
@@ -737,8 +737,8 @@ rtwce_init(struct ifnet *ifp)
 
 	IEEE80211_ADDR_COPY(ic->ic_myaddr, CLLADDR(ifp->if_sadl));
 	rtwce_set_addr(sc, 0x610, ic->ic_myaddr);
-	/* Rates for ACK and CTS replies, and retry limits. */
-	WR4(sc, REG_RRSR, (RD4(sc, REG_RRSR) & ~0xfffffU) | 0x15f);
+	rtwce_set_channel(sc, 1);
+	/* Retry limits. */
 	WR2(sc, REG_RETRY_LIMIT, 0x3030);
 
 	sc->sc_running = true;
@@ -866,6 +866,7 @@ rtwce_net_attach(struct rtwce_softc *sc)
 	ic->ic_state = IEEE80211_S_INIT;
 	ic->ic_caps = IEEE80211_C_SHPREAMBLE | IEEE80211_C_SHSLOT |
 	    IEEE80211_C_WPA | IEEE80211_C_MONITOR;
+	ic->ic_sup_rates[IEEE80211_MODE_11A] = ieee80211_std_rateset_11a;
 	ic->ic_sup_rates[IEEE80211_MODE_11B] = ieee80211_std_rateset_11b;
 	ic->ic_sup_rates[IEEE80211_MODE_11G] = ieee80211_std_rateset_11g;
 	for (i = 1; i <= 11; i++) {
@@ -874,6 +875,11 @@ rtwce_net_attach(struct rtwce_softc *sc)
 		ic->ic_channels[i].ic_flags = IEEE80211_CHAN_CCK |
 		    IEEE80211_CHAN_OFDM | IEEE80211_CHAN_DYN |
 		    IEEE80211_CHAN_2GHZ;
+	}
+	for (i = 36; i <= 165; i += i == 48 ? 101 : 4) {
+		ic->ic_channels[i].ic_freq =
+		    ieee80211_ieee2mhz(i, IEEE80211_CHAN_5GHZ);
+		ic->ic_channels[i].ic_flags = IEEE80211_CHAN_A;
 	}
 	IEEE80211_ADDR_COPY(ic->ic_myaddr, sc->sc_mac);
 

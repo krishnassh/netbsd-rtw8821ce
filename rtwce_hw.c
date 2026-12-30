@@ -277,11 +277,25 @@ rtwce_read_mac(struct rtwce_softc *sc, uint8_t *mac)
 		sc->sc_xtal = log[0xb9] & 0x3f;
 		sc->sc_rfe = log[0xca] & 0x1f;
 		sc->sc_pkg = (log[0xca] & BIT(5)) ? 1 : 0;
-		memcpy(sc->sc_pwr_cck, log + 0x10, 6);
-		memcpy(sc->sc_pwr_ht40, log + 0x16, 5);
-		/* signed low nibble */
-		sc->sc_pwr_ofdm_diff = (int8_t)(log[0x1b] << 4) >> 4;
+		{
+			/*
+			 * Power calibration: 42 bytes per antenna path,
+			 * 2.4 GHz then 5 GHz.  Front ends 2 and 4 use the
+			 * second path's 2.4 GHz values.  Differences are
+			 * signed low nibbles.
+			 */
+			const uint8_t *p2 = log + 0x10 +
+			    (sc->sc_rfe == 2 || sc->sc_rfe == 4 ? 42 : 0);
+
+			memcpy(sc->sc_pwr_cck, p2, 6);
+			memcpy(sc->sc_pwr_ht40, p2 + 6, 5);
+			sc->sc_pwr_ofdm_diff = (int8_t)(p2[11] << 4) >> 4;
+			memcpy(sc->sc_pwr5, log + 0x22, 14);
+			sc->sc_pwr5_ofdm_diff =
+			    (int8_t)(log[0x30] << 4) >> 4;
+		}
 		sc->sc_swing = log[0xc6];
+		sc->sc_swing5 = log[0xc7];
 	}
 
 	kmem_free(log, RTWCE_EFUSE_SIZE);

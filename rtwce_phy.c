@@ -346,31 +346,66 @@ rtwce_antenna(struct rtwce_softc *sc, bool is5g)
  * Set the transmit power of the CCK and OFDM rates: the card's calibrated
  * base value plus the by-rate offset, never above the regulatory limit.
  */
+static int
+rtwce_5g_index(u_int chan)
+{
+	u_int i;
+
+	for (i = 0; i < __arraycount(rtwce_5g); i++)
+		if (rtwce_5g[i].chan == chan)
+			return i;
+	return -1;
+}
+
+/* The channels we have power data for, and so may transmit on. */
+bool
+rtwce_channel_ok(u_int chan)
+{
+	return (chan >= 1 && chan <= 11) || rtwce_5g_index(chan) >= 0;
+}
+
+/*
+ * Set the transmit power of the CCK and OFDM rates: the card's calibrated
+ * base value plus the by-rate offset, never above the regulatory limit.
+ */
 static void
 rtwce_set_txpower(struct rtwce_softc *sc, u_int chan)
 {
 	static const uint32_t swing[4] = { 0x200, 0x16a, 0x101, 0x0b6 };
+	const bool is5g = chan > 14;
+	const int ch5 = is5g ? rtwce_5g_index(chan) : -1;
 	const u_int group = chan <= 2 ? 0 : chan <= 5 ? 1 : chan <= 8 ? 2 : 3;
+	const u_int bbswing = is5g ? sc->sc_swing5 : sc->sc_swing;
 	uint32_t word = 0;
 	u_int rate;
 
-	mask4(sc, 0xc1c, 0xffe00000,
-	    swing[(sc->sc_swing > 9 ? 0 : sc->sc_swing) / 3]);
+	mask4(sc, 0xc1c, 0xffe00000, swing[(bbswing > 9 ? 0 : bbswing) / 3]);
 
-	/* Rates 0-3 are CCK, 4-11 are OFDM. */
-	for (rate = 0; rate < 12; rate++) {
+	/* Rates 0-3 are CCK (2.4 GHz only), 4-11 are OFDM. */
+	for (rate = is5g ? 4 : 0; rate < 12; rate++) {
 		const bool cck = rate < 4;
+		const int8_t *table;
 		int base, ref, limit, off, idx;
 
-		base = cck ? sc->sc_pwr_cck[group] : sc->sc_pwr_ht40[group];
+		if (is5g)
+			base = sc->sc_pwr5[rtwce_5g[ch5].group];
+		else
+			base = cck ? sc->sc_pwr_cck[group] :
+			    sc->sc_pwr_ht40[group];
 		if (base > 0x3f)
 			base = 0x20;		/* not programmed */
 		if (!cck)
-			base += sc->sc_pwr_ofdm_diff;
-		ref = cck ? rtwce_rate_cck[3] : rtwce_rate_ofdm[7];
-		limit = (cck ? rtwce_limit_cck : rtwce_limit_ofdm)[chan - 1];
-		off = (cck ? rtwce_rate_cck[rate] :
-		    rtwce_rate_ofdm[rate - 4]) - ref;
+			base += is5g ? sc->sc_pwr5_ofdm_diff :
+			    sc->sc_pwr_ofdm_diff;
+
+		table = is5g ? rtwce_rate_ofdm_5g : rtwce_rate_ofdm;
+		ref = cck ? rtwce_rate_cck[3] : table[7];
+		off = (cck ? rtwce_rate_cck[rate] : table[rate - 4]) - ref;
+		if (is5g)
+			limit = rtwce_5g[ch5].limit;
+		else
+			limit = (cck ? rtwce_limit_cck :
+			    rtwce_limit_ofdm)[chan - 1];
 		off = imin(off, limit - ref);
 		idx = imax(0, imin(base + off, 0x3f));
 
@@ -470,8 +505,13 @@ rtwce_set_channel(struct rtwce_softc *sc, u_int chan)
 	mask4(sc, 0x8f0, BIT(31), 0);
 
 	rtwce_antenna(sc, is5g);
-	if (chan >= 1 && chan <= 11)
+	if (rtwce_channel_ok(chan))
 		rtwce_set_txpower(sc, chan);
+
+	/* Rates for ACK and CTS replies; no CCK on 5 GHz. */
+	WR4(sc, REG_RRSR, (RD4(sc, REG_RRSR) & ~0xfffffU) |
+	    (is5g ? 0x150 : 0x15f));
+	sc->sc_chan = chan;
 }
 
 /* Undo sensitivity adjustments, as before scanning. */

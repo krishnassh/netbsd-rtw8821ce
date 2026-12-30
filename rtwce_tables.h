@@ -5985,3 +5985,23 @@ static const int8_t rtwce_rate_cck[4] = { 38, 36, 34, 32 };
 static const int8_t rtwce_rate_ofdm[8] = { 36, 36, 36, 36, 34, 32, 30, 28 };
 static const int8_t rtwce_limit_cck[11] = { 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28 };
 static const int8_t rtwce_limit_ofdm[11] = { 30, 30, 30, 30, 30, 30, 30, 30, 30, 26, 22 };
+
+/*
+ * 5 GHz channels without radar detection, with their power group in the
+ * eFuse and the lowest OFDM limit of all regulatory domains that allow them.
+ */
+static const struct {
+	uint8_t chan, group;
+	int8_t limit;
+} rtwce_5g[] = {
+	{ 36, 0, 27 },
+	{ 40, 0, 27 },
+	{ 44, 1, 27 },
+	{ 48, 1, 27 },
+	{ 149, 10, 14 },
+	{ 153, 10, 14 },
+	{ 157, 11, 14 },
+	{ 161, 11, 14 },
+	{ 165, 12, 14 },
+};
+static const int8_t rtwce_rate_ofdm_5g[8] = { 34, 34, 34, 34, 32, 30, 28, 26 };

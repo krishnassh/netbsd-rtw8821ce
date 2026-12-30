@@ -111,7 +111,11 @@ struct rtwce_softc {
 	uint8_t			sc_pkg;
 	uint8_t			sc_xtal;	/* crystal calibration */
 	uint8_t			sc_swing;
+	uint8_t			sc_swing5;
 	uint8_t			sc_pwr_cck[6];
+	uint8_t			sc_pwr5[14];
+	int8_t			sc_pwr5_ofdm_diff;
+	u_int			sc_chan;	/* tuned to */
 	uint8_t			sc_pwr_ht40[5];
 	int8_t			sc_pwr_ofdm_diff;
 	uint32_t		sc_cck[3];
@@ -169,5 +173,6 @@ void	rtwce_h2c(struct rtwce_softc *, uint32_t, uint32_t);
 int	rtwce_mac_init(struct rtwce_softc *);
 void	rtwce_phy_init(struct rtwce_softc *);
 void	rtwce_set_channel(struct rtwce_softc *, u_int);
+bool	rtwce_channel_ok(u_int);
 void	rtwce_dig(struct rtwce_softc *);
 void	rtwce_dig_reset(struct rtwce_softc *);

@@ -12,7 +12,7 @@
 The
 .Nm
 driver supports the Realtek RTL8821CE wireless adapter in station and
-monitor mode, using 802.11b and 802.11g on 2.4 GHz channels 1 to 11.
+monitor mode, using 802.11a, b and g on channels 1 to 11, 36 to 48 and 149 to 165.
 The transmit rate is chosen by the adapter's firmware.
 WPA is supported with
 .Xr wpa_supplicant 8 ,
@@ -30,5 +30,5 @@ Firmware, loaded each time the interface is brought up.
 .Sh AUTHORS
 The driver is derived from the Linux rtw88 driver by Realtek Corporation.
 .Sh BUGS
-There is no support for 5 GHz, 802.11n, 802.11ac, hardware encryption,
+There is no support for channels needing radar detection, 802.11n, 802.11ac, hardware encryption,
 access point mode, or radio calibration.
