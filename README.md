@@ -8,7 +8,7 @@ encryption.
 
 Tested on NetBSD 11.1 amd64 (cut E card, firmware 24.11) on a WPA2 network,
 on real hardware and in a VM with the card passed through (downloads of about
-20 Mbit/s there). Suspend/resume and long-term use are untested.
+24 Mbit/s there). Suspend/resume and long-term use are untested.
 
 ## Build and load
 

@@ -6,6 +6,7 @@
 #include <sys/callout.h>
 #include <sys/device.h>
 #include <sys/socket.h>
+#include <sys/workqueue.h>
 
 #include <net/if.h>
 #include <net/if_ether.h>
@@ -133,6 +134,12 @@ struct rtwce_softc {
 	u_int			sc_h2cbox;	/* next firmware mailbox */
 	u_int			sc_beacon_age;	/* seconds since one was heard */
 	u_int			sc_rssi;	/* of our AP, 0-100 */
+	u_int			sc_ticks;	/* while associated */
+	u_int			sc_igi;		/* receiver initial gain */
+	u_int			sc_igi_def;	/* and its value from the table */
+	struct workqueue	*sc_wq;		/* restarts a hung chip */
+	struct work		sc_reset_work;
+	bool			sc_reset_pending;
 	int			sc_tx_timer;
 	bool			sc_attached;
 	bool			sc_running;
@@ -162,3 +169,5 @@ void	rtwce_h2c(struct rtwce_softc *, uint32_t, uint32_t);
 int	rtwce_mac_init(struct rtwce_softc *);
 void	rtwce_phy_init(struct rtwce_softc *);
 void	rtwce_set_channel(struct rtwce_softc *, u_int);
+void	rtwce_dig(struct rtwce_softc *);
+void	rtwce_dig_reset(struct rtwce_softc *);

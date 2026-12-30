@@ -102,6 +102,7 @@ static int	rtwce_init(struct ifnet *);
 static void	rtwce_stop(struct ifnet *, int);
 static void	rtwce_start(struct ifnet *);
 static void	rtwce_tx_drain(struct rtwce_softc *);
+static void	rtwce_reset(struct rtwce_softc *);
 
 CFATTACH_DECL_NEW(rtwce, sizeof(struct rtwce_softc),
     rtwce_match, rtwce_attach, rtwce_detach, NULL);
@@ -337,6 +338,31 @@ rtwce_start(struct ifnet *ifp)
 	}
 }
 
+/* Restarting sleeps (firmware is read from disk), so do it in a thread. */
+static void
+rtwce_reset(struct rtwce_softc *sc)
+{
+	if (sc->sc_reset_pending)
+		return;
+	sc->sc_reset_pending = true;
+	workqueue_enqueue(sc->sc_wq, &sc->sc_reset_work, NULL);
+}
+
+static void
+rtwce_reset_work(struct work *wk, void *arg)
+{
+	struct rtwce_softc *sc = arg;
+	struct ifnet *ifp = &sc->sc_ec.ec_if;
+	int s;
+
+	s = splnet();
+	sc->sc_reset_pending = false;
+	if ((ifp->if_flags & (IFF_UP | IFF_RUNNING)) ==
+	    (IFF_UP | IFF_RUNNING))
+		(void)rtwce_init(ifp);
+	splx(s);
+}
+
 static void
 rtwce_watchdog(struct ifnet *ifp)
 {
@@ -345,8 +371,10 @@ rtwce_watchdog(struct ifnet *ifp)
 	ifp->if_timer = 0;
 	if (sc->sc_tx_timer > 0) {
 		if (--sc->sc_tx_timer == 0) {
-			aprint_error_dev(sc->sc_dev, "transmit timeout\n");
+			aprint_error_dev(sc->sc_dev,
+			    "transmit timeout, restarting\n");
 			if_statinc(ifp, if_oerrors);
+			rtwce_reset(sc);
 		} else
 			ifp->if_timer = 1;
 	}
@@ -392,6 +420,40 @@ rtwce_beacon_seen(struct rtwce_softc *sc, const uint8_t *p, u_int len,
 	sc->sc_rssi = rssi;
 }
 
+/*
+ * Signal strength from the PHY status, 0-100 (dBm + 100).  CCK frames
+ * report the receiver's gain settings, OFDM frames report power.
+ */
+static u_int
+rtwce_rssi(struct rtwce_softc *sc, const uint8_t *st, u_int len)
+{
+	/* By LNA index, for front end type 0 and for the others. */
+	static const int8_t gain0[8] =
+	    { 22, 8, -6, -22, -31, -40, -46, -52 };
+	static const int8_t gain1[16] = { 10, 6, 2, -2, -6, -10, -14, -17,
+	    -20, -24, -28, -31, -34, -37, -40, -44 };
+	uint32_t w3;
+	u_int lna, vga;
+	int dbm;
+
+	if (len < 16)
+		return 0;
+	if ((st[0] & 0xf) != 0) {
+		dbm = st[1] - 110;
+	} else {
+		w3 = le32dec(st + 12);
+		vga = (w3 >> 8) & 0x1f;
+		lna = ((w3 >> 13) & 0x7) | (((w3 >> 23) & 1) << 3);
+		if (sc->sc_rfe != 0)
+			dbm = gain1[lna] - 2 * vga;
+		else if (lna < __arraycount(gain0))
+			dbm = gain0[lna] - 2 * vga;
+		else
+			return 0;
+	}
+	return imax(0, imin(100, dbm + 100));
+}
+
 /* Pass one received frame to net80211. */
 static void
 rtwce_rx_frame(struct rtwce_softc *sc, const uint8_t *p)
@@ -404,7 +466,7 @@ rtwce_rx_frame(struct rtwce_softc *sc, const uint8_t *p)
 	const u_int off = RX_DESC_SIZE + info + shift;
 	struct ieee80211_node *ni;
 	struct mbuf *m;
-	int rssi = 0;
+	u_int rssi = 0;
 
 	if (w2 & BIT(28)) {			/* message from firmware */
 		if (off + len <= RX_BUFSIZE)
@@ -420,8 +482,8 @@ rtwce_rx_frame(struct rtwce_softc *sc, const uint8_t *p)
 		if_statinc(ifp, if_ierrors);
 		return;
 	}
-	if ((w0 & BIT(26)) && info >= 4)	/* PHY status: power */
-		rssi = imax(0, imin(100, p[RX_DESC_SIZE + shift + 1] - 10));
+	if (w0 & BIT(26))			/* PHY status present */
+		rssi = rtwce_rssi(sc, p + RX_DESC_SIZE + shift, info);
 
 	MGETHDR(m, M_DONTWAIT, MT_DATA);
 	if (m == NULL)
@@ -576,6 +638,8 @@ rtwce_link_tick(void *arg)
 			/* Signal strength guides rate adaptation. */
 			rtwce_h2c(sc, H2C_RSSI | (RTWCE_MACID << 8) |
 			    (sc->sc_rssi << 24), 0);
+			if ((sc->sc_ticks++ & 1) == 0)
+				rtwce_dig(sc);
 			callout_schedule(&sc->sc_link_to, hz);
 		}
 	}
@@ -617,6 +681,7 @@ rtwce_newstate(struct ieee80211com *ic, enum ieee80211_state nstate, int arg)
 		switch (nstate) {
 		case IEEE80211_S_SCAN:
 			rtwce_set_link(sc, NULL, 0);
+			rtwce_dig_reset(sc);
 			callout_schedule(&sc->sc_scan_to, mstohz(200));
 			break;
 		case IEEE80211_S_AUTH:
@@ -963,6 +1028,11 @@ rtwce_attach(device_t parent, device_t self, void *aux)
 	}
 	aprint_normal_dev(self, "interrupting at %s\n", intrstr);
 
+	if (workqueue_create(&sc->sc_wq, device_xname(self), rtwce_reset_work,
+	    sc, PRI_NONE, IPL_SOFTNET, 0)) {
+		aprint_error_dev(self, "can't create workqueue\n");
+		return;
+	}
 	rtwce_net_attach(sc);
 
 	if (pmf_device_register1(self, rtwce_suspend, rtwce_resume,
@@ -982,6 +1052,7 @@ rtwce_detach(device_t self, int flags)
 	if (sc->sc_attached) {
 		pmf_device_deregister(self);
 		rtwce_stop(ifp, 1);
+		workqueue_wait(sc->sc_wq, &sc->sc_reset_work);
 		ieee80211_ifdetach(&sc->sc_ic);
 		if_detach(ifp);
 		callout_halt(&sc->sc_scan_to, NULL);
@@ -989,6 +1060,8 @@ rtwce_detach(device_t self, int flags)
 		callout_halt(&sc->sc_link_to, NULL);
 		callout_destroy(&sc->sc_link_to);
 	}
+	if (sc->sc_wq != NULL)
+		workqueue_destroy(sc->sc_wq);
 	if (sc->sc_ih != NULL)
 		pci_intr_disestablish(sc->sc_pc, sc->sc_ih);
 	if (sc->sc_sih != NULL)

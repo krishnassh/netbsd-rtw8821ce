@@ -294,6 +294,7 @@ rtwce_phy_init(struct rtwce_softc *sc)
 	mask4(sc, 0x0a2c, BIT(18) | BIT(22), 0);	/* CCK report */
 
 	SET4(sc, 0x808, BIT(28) | BIT(29));		/* RX path on */
+	sc->sc_igi_def = sc->sc_igi = RD4(sc, 0xc50) & 0x7f;
 	sc->sc_cck[0] = RD4(sc, 0xa24);
 	sc->sc_cck[1] = RD4(sc, 0xa28);
 	sc->sc_cck[2] = RD4(sc, 0xaac);
@@ -471,4 +472,55 @@ rtwce_set_channel(struct rtwce_softc *sc, u_int chan)
 	rtwce_antenna(sc, is5g);
 	if (chan >= 1 && chan <= 11)
 		rtwce_set_txpower(sc, chan);
+}
+
+/* Undo sensitivity adjustments, as before scanning. */
+void
+rtwce_dig_reset(struct rtwce_softc *sc)
+{
+	sc->sc_igi = sc->sc_igi_def;
+	mask4(sc, 0xc50, 0x7f, sc->sc_igi);
+}
+
+/*
+ * Dynamic initial gain, simplified from rtw_phy_dig().  Raise the
+ * receiver's threshold when noise triggers it falsely too often, lower it
+ * when the air is quiet, within bounds set by the access point's signal.
+ * Called every other second while associated.
+ */
+void
+rtwce_dig(struct rtwce_softc *sc)
+{
+	u_int fa, igi, rssi, lower, upper;
+
+	fa = RD2(sc, 0xf48);			/* OFDM false alarms */
+	if (RD4(sc, 0x808) & BIT(28))		/* CCK receiver on */
+		fa += RD2(sc, 0xa5c);
+
+	/* Restart the hardware counters. */
+	SET4(sc, 0x9a4, BIT(17));
+	CLR4(sc, 0x9a4, BIT(17));
+	CLR4(sc, 0xa2c, BIT(15));
+	SET4(sc, 0xa2c, BIT(15));
+	SET4(sc, 0xb58, BIT(0));
+	CLR4(sc, 0xb58, BIT(0));
+
+	igi = sc->sc_igi;
+	if (fa > 750)
+		igi += 4;
+	else if (fa > 500)
+		igi += 3;
+	else if (fa > 250)
+		igi += 2;
+	igi -= 2;
+
+	rssi = uimax(sc->sc_rssi, 0x1c);
+	lower = uimin(rssi, 0x40);
+	upper = uimin(lower + 15, uimin(0x5a, rssi + 15));
+	igi = uimax(lower, uimin(igi, upper));
+
+	if (igi != sc->sc_igi) {
+		sc->sc_igi = igi;
+		mask4(sc, 0xc50, 0x7f, igi);
+	}
 }
