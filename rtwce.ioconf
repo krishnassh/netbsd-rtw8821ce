@@ -1,0 +1,11 @@
+ioconf rtwce
+
+include "conf/files"
+include "dev/pci/files.pci"
+
+device rtwce
+attach rtwce at pci
+
+pseudo-root pci*
+
+rtwce* at pci? dev ? function ?
