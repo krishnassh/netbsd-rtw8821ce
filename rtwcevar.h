@@ -1,0 +1,101 @@
+/* SPDX-License-Identifier: BSD-3-Clause */
+/* Shared definitions of the rtwce driver. */
+
+#include <sys/param.h>
+#include <sys/bus.h>
+#include <sys/device.h>
+
+#define BIT(n)			(1U << (n))
+#define GENMASK(h, l)		((uint32_t)__BITS(h, l))
+
+#include "rtwce_reg.h"
+
+/* Chip constants, from rtw8821c.c and pci.c. */
+#define RTWCE_BAR		PCI_BAR(2)
+#define RTWCE_RPWM		0x03d9
+#define RTWCE_SYS_FUNC_EN	0xd8
+#define RTWCE_EFUSE_SIZE	512	/* physical and logical */
+#define RTWCE_EFUSE_PROTECT	96
+#define RTWCE_EFUSE_MAC		0xd0	/* offset in the logical map */
+#define RTWCE_POLL_COUNT	20000
+
+#define RTWCE_FIRMWARE		"rtw8821c_fw.bin"
+#define RTWCE_FW_MAXSIZE	(256 * 1024)
+#define RTWCE_FW_HDR_SIZE	64
+#define RTWCE_FW_CHKSUM_SIZE	8
+#define RTWCE_FW_CHUNK		4096
+#define RTWCE_TXDESC_SIZE	48
+#define RTWCE_QSEL_BEACON	16
+#define RTWCE_RATEID_G		7
+#define RTWCE_RATE_6M		0x04
+
+/* OCP addresses, from mac.h. */
+#define RTWCE_OCP_TXBUF		0x18780000
+#define RTWCE_OCP_DMEM		0x00200000
+
+/* PCIe DMA registers, from pci.h. */
+#define RTK_PCI_CTRL		0x300
+#define BIT_RX_TAG_EN		BIT(15)
+#define BIT_RST_TRXDMA_INTF	BIT(20)
+#define RTK_PCI_TXBD_DESA_BCNQ	0x308
+#define RTK_PCI_TXBD_BCN_WORK	0x383
+#define BIT_PCI_BCNQ_FLAG	BIT(4)
+#define RTK_PCI_TXBD_RWPTR_CLR	0x39c
+#define RTK_PCI_TXBD_H2CQ_CSR	0x1330
+#define BIT_CLR_H2CQ_HW_IDX	BIT(8)
+#define BIT_CLR_H2CQ_HOST_IDX	BIT(16)
+#define RTK_PCI_HIMR0		0x0b0
+#define RTK_PCI_HIMR1		0x0b8
+#define RTK_PCI_HIMR3		0x10b8
+
+/*
+ * DMA area: the beacon queue ring, which carries the firmware, a zeroed
+ * ring that all unused queues point at, and the packet buffer.
+ */
+#define RTWCE_DMA_BCNQ		0
+#define RTWCE_DMA_IDLE		4096
+#define RTWCE_DMA_BUF		8192
+#define RTWCE_DMA_SIZE		16384
+
+/* TX buffer descriptor, from pci.h. */
+struct rtwce_txbd {
+	uint16_t buf_size;
+	uint16_t psb_len;
+	uint32_t dma;
+};
+
+struct rtwce_softc {
+	device_t		sc_dev;
+	bus_space_tag_t		sc_st;
+	bus_space_handle_t	sc_sh;
+	bus_size_t		sc_size;
+	uint8_t			sc_cut;
+
+	bus_dma_tag_t		sc_dmat;
+	bus_dmamap_t		sc_map;
+	bus_dma_segment_t	sc_seg;
+	uint8_t			*sc_dma;
+
+	bus_dmamap_t		sc_rxmap;
+	bus_dma_segment_t	sc_rxseg;
+	uint8_t			*sc_rx;		/* RX ring, then buffers */
+	u_int			sc_rxnext;
+
+	uint8_t			sc_rfe;		/* RF front end type */
+	uint8_t			sc_pkg;
+	uint8_t			sc_xtal;	/* crystal calibration */
+	uint32_t		sc_cck[3];
+};
+
+#define RD1(sc, r)	bus_space_read_1((sc)->sc_st, (sc)->sc_sh, (r))
+#define RD2(sc, r)	bus_space_read_2((sc)->sc_st, (sc)->sc_sh, (r))
+#define RD4(sc, r)	bus_space_read_4((sc)->sc_st, (sc)->sc_sh, (r))
+#define WR1(sc, r, v)	bus_space_write_1((sc)->sc_st, (sc)->sc_sh, (r), (v))
+#define WR2(sc, r, v)	bus_space_write_2((sc)->sc_st, (sc)->sc_sh, (r), (v))
+#define WR4(sc, r, v)	bus_space_write_4((sc)->sc_st, (sc)->sc_sh, (r), (v))
+#define SET4(sc, r, b)	WR4((sc), (r), RD4((sc), (r)) | (b))
+#define CLR4(sc, r, b)	WR4((sc), (r), RD4((sc), (r)) & ~(b))
+
+void	rtwce_ring_setup(struct rtwce_softc *);
+int	rtwce_wait(struct rtwce_softc *, uint32_t, uint32_t, uint32_t, int);
+void	rtwce_scan(struct rtwce_softc *);

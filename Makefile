@@ -3,7 +3,7 @@ S?=	/usr/src/sys
 
 KMOD=	if_rtwce
 IOCONF=	rtwce.ioconf
-SRCS=	if_rtwce.c
+SRCS=	if_rtwce.c rtwce_phy.c
 WARNS?=	5
 
 # generate ioconf.c from rtwce.ioconf

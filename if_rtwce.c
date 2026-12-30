@@ -5,8 +5,8 @@
  * Copyright(c) 2018-2019  Realtek Corporation
  * NetBSD port, 2026.
  *
- * Stage 2: attach, power on, read the MAC address, load the firmware and
- * check that it starts, power off.  No 802.11 support yet.
+ * Attach, power on, read the MAC address, load the firmware, then listen
+ * on each channel and print the networks heard.  No net80211 yet.
  */
 
 #include <sys/cdefs.h>
@@ -25,10 +25,7 @@
 #include <dev/pci/pcireg.h>
 #include <dev/pci/pcivar.h>
 
-#define BIT(n)			(1U << (n))
-#define GENMASK(h, l)		((uint32_t)__BITS(h, l))
-
-#include "rtwce_reg.h"
+#include "rtwcevar.h"
 
 /* Power sequence format, from rtw88 main.h. */
 struct rtw_pwr_seq_cmd {
@@ -70,82 +67,6 @@ struct rtw_pwr_seq_cmd {
 enum { RTW_PWR_DELAY_US, RTW_PWR_DELAY_MS };
 
 #include "rtwce_pwrseq.h"
-
-/* Chip constants, from rtw8821c.c and pci.c. */
-#define RTWCE_BAR		PCI_BAR(2)
-#define RTWCE_RPWM		0x03d9
-#define RTWCE_SYS_FUNC_EN	0xd8
-#define RTWCE_EFUSE_SIZE	512	/* physical and logical */
-#define RTWCE_EFUSE_PROTECT	96
-#define RTWCE_EFUSE_MAC		0xd0	/* offset in the logical map */
-#define RTWCE_POLL_COUNT	20000
-
-#define RTWCE_FIRMWARE		"rtw8821c_fw.bin"
-#define RTWCE_FW_MAXSIZE	(256 * 1024)
-#define RTWCE_FW_HDR_SIZE	64
-#define RTWCE_FW_CHKSUM_SIZE	8
-#define RTWCE_FW_CHUNK		4096
-#define RTWCE_TXDESC_SIZE	48
-#define RTWCE_QSEL_BEACON	16
-#define RTWCE_RATEID_G		7
-#define RTWCE_RATE_6M		0x04
-
-/* OCP addresses, from mac.h. */
-#define RTWCE_OCP_TXBUF		0x18780000
-#define RTWCE_OCP_DMEM		0x00200000
-
-/* PCIe DMA registers, from pci.h. */
-#define RTK_PCI_CTRL		0x300
-#define BIT_RX_TAG_EN		BIT(15)
-#define BIT_RST_TRXDMA_INTF	BIT(20)
-#define RTK_PCI_TXBD_DESA_BCNQ	0x308
-#define RTK_PCI_TXBD_BCN_WORK	0x383
-#define BIT_PCI_BCNQ_FLAG	BIT(4)
-#define RTK_PCI_TXBD_RWPTR_CLR	0x39c
-#define RTK_PCI_TXBD_H2CQ_CSR	0x1330
-#define BIT_CLR_H2CQ_HW_IDX	BIT(8)
-#define BIT_CLR_H2CQ_HOST_IDX	BIT(16)
-#define RTK_PCI_HIMR0		0x0b0
-#define RTK_PCI_HIMR1		0x0b8
-#define RTK_PCI_HIMR3		0x10b8
-
-/*
- * DMA area: the beacon queue ring, which carries the firmware, a zeroed
- * ring that all unused queues point at, and the packet buffer.
- */
-#define RTWCE_DMA_BCNQ		0
-#define RTWCE_DMA_IDLE		4096
-#define RTWCE_DMA_BUF		8192
-#define RTWCE_DMA_SIZE		16384
-
-/* TX buffer descriptor, from pci.h. */
-struct rtwce_txbd {
-	uint16_t buf_size;
-	uint16_t psb_len;
-	uint32_t dma;
-};
-
-struct rtwce_softc {
-	device_t		sc_dev;
-	bus_space_tag_t		sc_st;
-	bus_space_handle_t	sc_sh;
-	bus_size_t		sc_size;
-	uint8_t			sc_cut;
-
-	bus_dma_tag_t		sc_dmat;
-	bus_dmamap_t		sc_map;
-	bus_dma_segment_t	sc_seg;
-	uint8_t			*sc_dma;
-};
-
-#define RD1(sc, r)	bus_space_read_1((sc)->sc_st, (sc)->sc_sh, (r))
-#define RD2(sc, r)	bus_space_read_2((sc)->sc_st, (sc)->sc_sh, (r))
-#define RD4(sc, r)	bus_space_read_4((sc)->sc_st, (sc)->sc_sh, (r))
-#define WR1(sc, r, v)	bus_space_write_1((sc)->sc_st, (sc)->sc_sh, (r), (v))
-#define WR2(sc, r, v)	bus_space_write_2((sc)->sc_st, (sc)->sc_sh, (r), (v))
-#define WR4(sc, r, v)	bus_space_write_4((sc)->sc_st, (sc)->sc_sh, (r), (v))
-#define SET4(sc, r, b)	WR4((sc), (r), RD4((sc), (r)) | (b))
-#define CLR4(sc, r, b)	WR4((sc), (r), RD4((sc), (r)) & ~(b))
 
 static int	rtwce_match(device_t, cfdata_t, void *);
 static void	rtwce_attach(device_t, device_t, void *);
@@ -366,7 +287,12 @@ rtwce_read_mac(struct rtwce_softc *sc, uint8_t *mac)
 	if (error == 0)
 		error = rtwce_parse_efuse(phy, log);
 	if (error == 0)
+	{
 		memcpy(mac, log + RTWCE_EFUSE_MAC, ETHER_ADDR_LEN);
+		sc->sc_xtal = log[0xb9] & 0x3f;
+		sc->sc_rfe = log[0xca] & 0x1f;
+		sc->sc_pkg = (log[0xca] & BIT(5)) ? 1 : 0;
+	}
 
 	kmem_free(log, RTWCE_EFUSE_SIZE);
 	kmem_free(phy, RTWCE_EFUSE_SIZE);
@@ -374,7 +300,7 @@ rtwce_read_mac(struct rtwce_softc *sc, uint8_t *mac)
 }
 
 /* Wait until (register & mask) == want. */
-static int
+int
 rtwce_wait(struct rtwce_softc *sc, uint32_t reg, uint32_t mask, uint32_t want,
     int usec)
 {
@@ -435,7 +361,7 @@ rtwce_dma_free(struct rtwce_softc *sc)
  * Mask interrupts and point every queue at our own memory.  Addresses left
  * behind by another OS must not survive.
  */
-static void
+void
 rtwce_ring_setup(struct rtwce_softc *sc)
 {
 	static const struct {
@@ -709,7 +635,7 @@ fail:
 	return error;
 }
 
-static void
+static int
 rtwce_firmware(struct rtwce_softc *sc)
 {
 	firmware_handle_t fh;
@@ -722,13 +648,13 @@ rtwce_firmware(struct rtwce_softc *sc)
 		aprint_error_dev(sc->sc_dev,
 		    "can't open firmware if_rtwce/%s: %d\n",
 		    RTWCE_FIRMWARE, error);
-		return;
+		return error;
 	}
 	size = firmware_get_size(fh);
 	if (size < RTWCE_FW_HDR_SIZE || size > RTWCE_FW_MAXSIZE) {
 		aprint_error_dev(sc->sc_dev, "bad firmware size %zu\n", size);
 		(void)firmware_close(fh);
-		return;
+		return EINVAL;
 	}
 	fw = firmware_malloc(size);
 	error = firmware_read(fh, 0, fw, size);
@@ -742,6 +668,7 @@ rtwce_firmware(struct rtwce_softc *sc)
 		aprint_normal_dev(sc->sc_dev,
 		    "firmware %u.%u running\n", le16dec(fw + 4), fw[6]);
 	firmware_free(fw, size);
+	return error;
 }
 
 static int
@@ -818,7 +745,9 @@ rtwce_attach(device_t parent, device_t self, void *aux)
 	rtwce_ring_setup(sc);
 	pci_conf_write(pa->pa_pc, pa->pa_tag, PCI_COMMAND_STATUS_REG,
 	    csr | PCI_COMMAND_MASTER_ENABLE);
-	rtwce_firmware(sc);
+	if (rtwce_firmware(sc) == 0)
+		rtwce_scan(sc);
+	WR1(sc, REG_CR, 0);
 	pci_conf_write(pa->pa_pc, pa->pa_tag, PCI_COMMAND_STATUS_REG, csr);
 
 	(void)rtwce_power_switch(sc, false);
