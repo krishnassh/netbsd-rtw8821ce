@@ -5,9 +5,8 @@ Realtek RTL8821CE Wi-Fi driver for NetBSD, ported from Linux rtw88.
 Station mode, 802.11b/g on 2.4 GHz channels 1-11, WPA with `wpa_supplicant`.
 No 5 GHz, 802.11n or power saving.
 
-**Tested so far:** on NetBSD 11.1 amd64 (cut E card, firmware 24.11) it scans,
-authenticates, associates, and its WPA2 handshake frames reach the access
-point. A completed handshake and normal data traffic are **not yet tested**.
+Tested on NetBSD 11.1 amd64 (cut E card, firmware 24.11) on a WPA2 network:
+DHCP, IPv6 and downloads of roughly 8-19 Mbit/s work. Longer use is untested.
 
 ## Build and load
 
@@ -34,6 +33,11 @@ Then:
     ifconfig rtwce0 up
     wpa_supplicant -B -i rtwce0 -c /etc/wpa_supplicant.conf
     dhcpcd rtwce0
+
+For faster downloads, raise NetBSD's TCP window:
+
+    sysctl -w kern.sbmax=1048576
+    sysctl -w net.inet.tcp.recvspace=262144
 
 ## License
 

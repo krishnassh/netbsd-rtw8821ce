@@ -329,9 +329,11 @@ rtwce_rx_frame(struct rtwce_softc *sc, const uint8_t *p)
 
 	if (w2 & BIT(28))			/* message from firmware */
 		return;
+	/* Control frames such as ACK are too short to be of interest. */
+	if (len < sizeof(struct ieee80211_frame_min) + IEEE80211_CRC_LEN)
+		return;
 	/* CRC or ICV error, or a length we can't use. */
 	if ((w0 & (BIT(14) | BIT(15))) != 0 ||
-	    len < sizeof(struct ieee80211_frame_min) + IEEE80211_CRC_LEN ||
 	    len > MCLBYTES || off + len > RX_BUFSIZE) {
 		if_statinc(ifp, if_ierrors);
 		return;
