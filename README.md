@@ -3,8 +3,8 @@
 Realtek RTL8821CE driver for NetBSD, ported from Linux rtw88.
 
 **Early stage: it does not provide Wi-Fi yet.** It attaches to the card,
-powers it on and prints the MAC address. It builds and loads on NetBSD 11.1
-amd64, but has not been run on real hardware.
+powers it on and prints the MAC address. Tested on NetBSD 11.1 amd64 with a
+cut E card.
 
 ## Build and load
 
@@ -16,7 +16,7 @@ With the kernel source in `/usr/src/sys`, as root:
 
 ## To do
 
-- [ ] verify on hardware
+- [x] verify on hardware
 - [ ] firmware loading
 - [ ] TX/RX rings and interrupts
 - [ ] PHY/RF setup
