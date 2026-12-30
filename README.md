@@ -3,12 +3,12 @@
 Realtek RTL8821CE Wi-Fi driver for NetBSD, ported from Linux rtw88.
 
 Station mode, 802.11b/g on 2.4 GHz channels 1-11, WPA with `wpa_supplicant`.
-No 5 GHz, 802.11n or power saving.
+The card's firmware adapts the transmit rate. No 5 GHz, 802.11n or hardware
+encryption.
 
-Tested on NetBSD 11.1 amd64 (cut E card, firmware 24.11) on a WPA2 network:
-connecting, DHCP, IPv6 and installing software work on real hardware.
-Downloads reached roughly 8-19 Mbit/s in a VM with the card passed through.
-Long-term use is untested.
+Tested on NetBSD 11.1 amd64 (cut E card, firmware 24.11) on a WPA2 network,
+on real hardware and in a VM with the card passed through (downloads of about
+20 Mbit/s there). Suspend/resume and long-term use are untested.
 
 ## Build and load
 

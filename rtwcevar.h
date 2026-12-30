@@ -129,6 +129,10 @@ struct rtwce_softc {
 	int			(*sc_newstate)(struct ieee80211com *,
 				    enum ieee80211_state, int);
 	callout_t		sc_scan_to;
+	callout_t		sc_link_to;	/* runs while associated */
+	u_int			sc_h2cbox;	/* next firmware mailbox */
+	u_int			sc_beacon_age;	/* seconds since one was heard */
+	u_int			sc_rssi;	/* of our AP, 0-100 */
 	int			sc_tx_timer;
 	bool			sc_attached;
 	bool			sc_running;
@@ -152,6 +156,7 @@ int	rtwce_power_on(struct rtwce_softc *);
 int	rtwce_power_switch(struct rtwce_softc *, bool);
 int	rtwce_read_mac(struct rtwce_softc *, uint8_t *);
 int	rtwce_firmware(struct rtwce_softc *);
+void	rtwce_h2c(struct rtwce_softc *, uint32_t, uint32_t);
 
 /* rtwce_phy.c */
 int	rtwce_mac_init(struct rtwce_softc *);

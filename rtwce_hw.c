@@ -665,3 +665,26 @@ rtwce_firmware(struct rtwce_softc *sc)
 	return error;
 }
 
+
+/*
+ * Send a short command to the firmware through one of its four mailboxes.
+ * The caller serializes, at splnet.
+ */
+void
+rtwce_h2c(struct rtwce_softc *sc, uint32_t w0, uint32_t w1)
+{
+	const u_int box = sc->sc_h2cbox;
+	u_int i;
+
+	/* Wait for the firmware to empty the mailbox. */
+	for (i = 0; RD1(sc, REG_HMETFR) & (1U << box); i++) {
+		if (i == 30) {
+			aprint_error_dev(sc->sc_dev, "firmware not responding\n");
+			return;
+		}
+		delay(100);
+	}
+	WR4(sc, REG_HMEBOX0_EX + box * 4, w1);
+	WR4(sc, REG_HMEBOX0 + box * 4, w0);
+	sc->sc_h2cbox = (box + 1) % 4;
+}

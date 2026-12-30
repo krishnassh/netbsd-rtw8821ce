@@ -1,0 +1,34 @@
+.\"	$NetBSD$
+.\"
+.Dd December 30, 2026
+.Dt RTWCE 4
+.Os
+.Sh NAME
+.Nm rtwce
+.Nd Realtek RTL8821CE PCIe 802.11 wireless network driver
+.Sh SYNOPSIS
+.Cd "rtwce* at pci? dev ? function ?"
+.Sh DESCRIPTION
+The
+.Nm
+driver supports the Realtek RTL8821CE wireless adapter in station and
+monitor mode, using 802.11b and 802.11g on 2.4 GHz channels 1 to 11.
+The transmit rate is chosen by the adapter's firmware.
+WPA is supported with
+.Xr wpa_supplicant 8 ,
+with encryption done in software.
+.Sh FILES
+.Bl -tag -width Pa
+.It Pa /libdata/firmware/if_rtwce/rtw8821c_fw.bin
+Firmware, loaded each time the interface is brought up.
+.El
+.Sh SEE ALSO
+.Xr ifmedia 4 ,
+.Xr pci 4 ,
+.Xr ifconfig 8 ,
+.Xr wpa_supplicant 8
+.Sh AUTHORS
+The driver is derived from the Linux rtw88 driver by Realtek Corporation.
+.Sh BUGS
+There is no support for 5 GHz, 802.11n, 802.11ac, hardware encryption,
+access point mode, or radio calibration.

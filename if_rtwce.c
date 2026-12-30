@@ -66,12 +66,28 @@ static const struct {
 #define RX_DESC_SIZE		24
 #define RX_DMA_SIZE		(PAGE_SIZE + RX_COUNT * RX_STRIDE)
 
-/* Hardware rate codes and rate tables. */
+/* Hardware rate codes: CCK 0-3, then OFDM 4-11.  Rate tables. */
 #define RATE_1M			0x00
 #define RATE_6M			0x04
-#define RATE_24M		0x08
+#define RATEID_BG		6
 #define RATEID_G		7
 #define RATEID_B		8
+
+/* Firmware commands and messages, from fw.h. */
+#define H2C_MEDIA_STATUS	0x01
+#define H2C_RA_INFO		0x40
+#define H2C_RSSI		0x42
+#define C2H_RA_RPT		0x0c
+
+/* The one station the firmware tracks for us: the access point. */
+#define RTWCE_MACID		0
+
+/* Seconds without a beacon before the access point is considered gone. */
+#define RTWCE_BEACON_TIMEOUT	7
+
+/* Rates in the order of their hardware codes, in 500 kbit/s. */
+static const uint8_t rtwce_rates[12] =
+    { 2, 4, 11, 22, 12, 18, 24, 36, 48, 72, 96, 108 };
 
 struct rtwce_rxbd {
 	uint16_t buf_size;
@@ -85,6 +101,7 @@ static int	rtwce_detach(device_t, int);
 static int	rtwce_init(struct ifnet *);
 static void	rtwce_stop(struct ifnet *, int);
 static void	rtwce_start(struct ifnet *);
+static void	rtwce_tx_drain(struct rtwce_softc *);
 
 CFATTACH_DECL_NEW(rtwce, sizeof(struct rtwce_softc),
     rtwce_match, rtwce_attach, rtwce_detach, NULL);
@@ -136,6 +153,7 @@ rtwce_tx(struct rtwce_softc *sc, struct mbuf *m, struct ieee80211_node *ni)
 	struct rtwce_txbd *bd;
 	uint32_t *desc, pa;
 	uint8_t *buf;
+	bool fixed;
 	u_int rate, rateid, len, i;
 	bool eapol = false;
 
@@ -162,12 +180,17 @@ rtwce_tx(struct rtwce_softc *sc, struct mbuf *m, struct ieee80211_node *ni)
 	if (len > TX_STRIDE - TX_DESC_SIZE)
 		goto drop;
 
-	if (mgmt || mcast || eapol) {
-		rate = mgmt ? RATE_1M : RATE_6M;
-		rateid = mgmt ? RATEID_B : RATEID_G;
+	/*
+	 * Management, broadcast and EAPOL frames go at a low fixed rate.
+	 * For everything else the firmware picks and adapts the rate.
+	 */
+	fixed = mgmt || mcast || eapol;
+	if (mgmt) {
+		rate = RATE_1M;
+		rateid = RATEID_B;
 	} else {
-		rate = RATE_24M;
-		rateid = RATEID_G;
+		rate = fixed ? RATE_6M : 0;
+		rateid = fixed ? RATEID_G : RATEID_BG;
 	}
 
 	buf = txq->dma.kva + PAGE_SIZE + i * TX_STRIDE;
@@ -177,8 +200,8 @@ rtwce_tx(struct rtwce_softc *sc, struct mbuf *m, struct ieee80211_node *ni)
 	desc[0] = htole32(len | (TX_DESC_SIZE << 16) |
 	    (mcast ? BIT(24) : 0) | BIT(26) | BIT(31));
 	desc[1] = htole32((rtwce_txreg[q].qsel << 8) | (rateid << 16));
-	/* Fixed rate.  Unicast data may fall back to lower ones. */
-	desc[3] = htole32(BIT(8) | (mgmt || mcast || eapol ? BIT(10) : 0));
+	/* Use the rate below, without falling back to others. */
+	desc[3] = htole32(fixed ? BIT(8) | BIT(10) : 0);
 	desc[4] = htole32(rate);
 	desc[8] = htole32(BIT(15));		/* hardware sequence number */
 	m_copydata(m, 0, len, buf + TX_DESC_SIZE);
@@ -237,6 +260,23 @@ rtwce_tx_done(struct rtwce_softc *sc)
 		sc->sc_tx_timer = 0;
 	if (!rtwce_tx_full(sc))
 		ifp->if_flags &= ~IFF_OACTIVE;
+}
+
+/* Send what is queued and give the chip up to 50 ms to finish. */
+static void
+rtwce_tx_drain(struct rtwce_softc *sc)
+{
+	u_int i, q, busy;
+
+	rtwce_start(&sc->sc_ec.ec_if);
+	for (i = 0; i < 500; i++) {
+		rtwce_tx_done(sc);
+		for (busy = 0, q = 0; q < RTWCE_NTXQ; q++)
+			busy |= sc->sc_txq[q].done != sc->sc_txq[q].cur;
+		if (!busy)
+			return;
+		delay(100);
+	}
 }
 
 static void
@@ -313,6 +353,45 @@ rtwce_watchdog(struct ifnet *ifp)
 	ieee80211_watchdog(&sc->sc_ic);
 }
 
+/* The firmware reports the rate it has settled on. */
+static void
+rtwce_c2h(struct rtwce_softc *sc, const uint8_t *p, u_int len)
+{
+	struct ieee80211com *ic = &sc->sc_ic;
+	struct ieee80211_node *ni = ic->ic_bss;
+	u_int code, i;
+
+	/* Message ID, sequence number, payload. */
+	if (len < 4 || p[0] != C2H_RA_RPT || p[3] != RTWCE_MACID ||
+	    ic->ic_state != IEEE80211_S_RUN)
+		return;
+	code = p[2] & 0x7f;
+	if (code >= __arraycount(rtwce_rates))
+		return;
+	for (i = 0; i < ni->ni_rates.rs_nrates; i++) {
+		if ((ni->ni_rates.rs_rates[i] & IEEE80211_RATE_VAL) ==
+		    rtwce_rates[code]) {
+			ni->ni_txrate = i;	/* shown by ifconfig */
+			return;
+		}
+	}
+}
+
+static void
+rtwce_beacon_seen(struct rtwce_softc *sc, const uint8_t *p, u_int len,
+    u_int rssi)
+{
+	struct ieee80211com *ic = &sc->sc_ic;
+
+	if (ic->ic_state != IEEE80211_S_RUN ||
+	    len < sizeof(struct ieee80211_frame) ||
+	    p[0] != IEEE80211_FC0_SUBTYPE_BEACON ||
+	    !IEEE80211_ADDR_EQ(p + 16, ic->ic_bss->ni_bssid))
+		return;
+	sc->sc_beacon_age = 0;
+	sc->sc_rssi = rssi;
+}
+
 /* Pass one received frame to net80211. */
 static void
 rtwce_rx_frame(struct rtwce_softc *sc, const uint8_t *p)
@@ -327,8 +406,11 @@ rtwce_rx_frame(struct rtwce_softc *sc, const uint8_t *p)
 	struct mbuf *m;
 	int rssi = 0;
 
-	if (w2 & BIT(28))			/* message from firmware */
+	if (w2 & BIT(28)) {			/* message from firmware */
+		if (off + len <= RX_BUFSIZE)
+			rtwce_c2h(sc, p + off, len);
 		return;
+	}
 	/* Control frames such as ACK are too short to be of interest. */
 	if (len < sizeof(struct ieee80211_frame_min) + IEEE80211_CRC_LEN)
 		return;
@@ -355,6 +437,7 @@ rtwce_rx_frame(struct rtwce_softc *sc, const uint8_t *p)
 	memcpy(mtod(m, void *), p + off, m->m_len);
 	m_set_rcvif(m, ifp);
 
+	rtwce_beacon_seen(sc, mtod(m, const uint8_t *), m->m_len, rssi);
 	ni = ieee80211_find_rxnode(ic, mtod(m, struct ieee80211_frame_min *));
 	ieee80211_input(ic, m, ni, rssi, 0);
 	ieee80211_free_node(ni);
@@ -440,6 +523,65 @@ rtwce_set_addr(struct rtwce_softc *sc, uint32_t reg, const uint8_t *addr)
 		WR1(sc, reg + i, addr[i]);
 }
 
+/*
+ * Tell the firmware about the access point, so it can choose transmit
+ * rates from the ones both sides support.
+ */
+static void
+rtwce_join(struct rtwce_softc *sc)
+{
+	const struct ieee80211_node *ni = sc->sc_ic.ic_bss;
+	uint32_t mask = 0, rateid;
+	u_int i, code;
+
+	for (i = 0; i < ni->ni_rates.rs_nrates; i++)
+		for (code = 0; code < __arraycount(rtwce_rates); code++)
+			if ((ni->ni_rates.rs_rates[i] & IEEE80211_RATE_VAL) ==
+			    rtwce_rates[code])
+				mask |= 1U << code;
+	if ((mask & 0xff0) == 0)
+		rateid = RATEID_B;
+	else if ((mask & 0xf) == 0)
+		rateid = RATEID_G;
+	else
+		rateid = RATEID_BG;
+
+	sc->sc_beacon_age = 0;
+	rtwce_h2c(sc, H2C_MEDIA_STATUS | BIT(8) | (RTWCE_MACID << 16), 0);
+	/* Initial rate level 1, 20 MHz, power training off. */
+	rtwce_h2c(sc, H2C_RA_INFO | (RTWCE_MACID << 8) | (rateid << 16) |
+	    (1U << 21) | BIT(30), mask);
+}
+
+static void
+rtwce_leave(struct rtwce_softc *sc)
+{
+	rtwce_h2c(sc, H2C_MEDIA_STATUS | (RTWCE_MACID << 16), 0);
+}
+
+/* Once a second while associated. */
+static void
+rtwce_link_tick(void *arg)
+{
+	struct rtwce_softc *sc = arg;
+	struct ieee80211com *ic = &sc->sc_ic;
+	int s;
+
+	s = splnet();
+	if (sc->sc_running && ic->ic_state == IEEE80211_S_RUN &&
+	    ic->ic_opmode == IEEE80211_M_STA) {
+		if (++sc->sc_beacon_age > RTWCE_BEACON_TIMEOUT) {
+			ieee80211_beacon_miss(ic);
+		} else {
+			/* Signal strength guides rate adaptation. */
+			rtwce_h2c(sc, H2C_RSSI | (RTWCE_MACID << 8) |
+			    (sc->sc_rssi << 24), 0);
+			callout_schedule(&sc->sc_link_to, hz);
+		}
+	}
+	splx(s);
+}
+
 static void
 rtwce_set_link(struct rtwce_softc *sc, const uint8_t *bssid, u_int aid)
 {
@@ -460,6 +602,11 @@ rtwce_newstate(struct ieee80211com *ic, enum ieee80211_state nstate, int arg)
 
 	s = splnet();
 	callout_stop(&sc->sc_scan_to);
+	callout_stop(&sc->sc_link_to);
+
+	if (sc->sc_running && ic->ic_opmode == IEEE80211_M_STA &&
+	    ic->ic_state == IEEE80211_S_RUN && nstate != IEEE80211_S_RUN)
+		rtwce_leave(sc);
 
 	if (sc->sc_running && nstate != IEEE80211_S_INIT) {
 		const u_int chan = ieee80211_chan2ieee(ic, ic->ic_curchan);
@@ -479,6 +626,10 @@ rtwce_newstate(struct ieee80211com *ic, enum ieee80211_state nstate, int arg)
 		case IEEE80211_S_RUN:
 			rtwce_set_link(sc, ic->ic_bss->ni_bssid,
 			    ic->ic_bss->ni_associd);
+			if (ic->ic_opmode == IEEE80211_M_STA) {
+				rtwce_join(sc);
+				callout_schedule(&sc->sc_link_to, hz);
+			}
 			break;
 		default:
 			break;
@@ -511,6 +662,7 @@ rtwce_init(struct ifnet *ifp)
 	if (error)
 		goto fail;
 	rtwce_data_rings(sc);
+	sc->sc_h2cbox = 0;
 	error = rtwce_mac_init(sc);
 	if (error) {
 		aprint_error_dev(sc->sc_dev, "MAC setup failed\n");
@@ -550,11 +702,20 @@ rtwce_stop(struct ifnet *ifp, int disable)
 	int s;
 
 	s = splnet();
+	/*
+	 * Leaving the network queues a disassociation.  Send it while the
+	 * interface still runs, or the access point keeps our old session
+	 * and ignores the next attempt to join.
+	 */
+	ieee80211_new_state(&sc->sc_ic, IEEE80211_S_INIT, -1);
+	if (sc->sc_running)
+		rtwce_tx_drain(sc);
+
 	ifp->if_timer = 0;
 	sc->sc_tx_timer = 0;
 	ifp->if_flags &= ~(IFF_RUNNING | IFF_OACTIVE);
 	callout_stop(&sc->sc_scan_to);
-	ieee80211_new_state(&sc->sc_ic, IEEE80211_S_INIT, -1);
+	callout_stop(&sc->sc_link_to);
 
 	if (sc->sc_running) {
 		sc->sc_running = false;
@@ -673,6 +834,36 @@ rtwce_net_attach(struct rtwce_softc *sc)
 	sc->sc_attached = true;
 }
 
+static bool
+rtwce_suspend(device_t self, const pmf_qual_t *qual)
+{
+	struct rtwce_softc *sc = device_private(self);
+
+	rtwce_stop(&sc->sc_ec.ec_if, 0);
+	return true;
+}
+
+static bool
+rtwce_resume(device_t self, const pmf_qual_t *qual)
+{
+	struct rtwce_softc *sc = device_private(self);
+	struct ifnet *ifp = &sc->sc_ec.ec_if;
+
+	if (ifp->if_flags & IFF_UP)
+		(void)rtwce_init(ifp);
+	return true;
+}
+
+/* Leave the chip powered off for whatever boots next. */
+static bool
+rtwce_shutdown(device_t self, int howto)
+{
+	struct rtwce_softc *sc = device_private(self);
+
+	rtwce_stop(&sc->sc_ec.ec_if, 1);
+	return true;
+}
+
 static int
 rtwce_match(device_t parent, cfdata_t match, void *aux)
 {
@@ -761,6 +952,8 @@ rtwce_attach(device_t parent, device_t self, void *aux)
 	    sizeof(intrbuf));
 	callout_init(&sc->sc_scan_to, 0);
 	callout_setfunc(&sc->sc_scan_to, rtwce_next_scan, sc);
+	callout_init(&sc->sc_link_to, 0);
+	callout_setfunc(&sc->sc_link_to, rtwce_link_tick, sc);
 	sc->sc_sih = softint_establish(SOFTINT_NET, rtwce_softintr, sc);
 	sc->sc_ih = pci_intr_establish_xname(pa->pa_pc, sc->sc_pihp[0],
 	    IPL_NET, rtwce_intr, sc, device_xname(self));
@@ -771,6 +964,12 @@ rtwce_attach(device_t parent, device_t self, void *aux)
 	aprint_normal_dev(self, "interrupting at %s\n", intrstr);
 
 	rtwce_net_attach(sc);
+
+	if (pmf_device_register1(self, rtwce_suspend, rtwce_resume,
+	    rtwce_shutdown))
+		pmf_class_network_register(self, &sc->sc_ec.ec_if);
+	else
+		aprint_error_dev(self, "can't establish power handler\n");
 }
 
 static int
@@ -781,11 +980,14 @@ rtwce_detach(device_t self, int flags)
 	u_int q;
 
 	if (sc->sc_attached) {
+		pmf_device_deregister(self);
 		rtwce_stop(ifp, 1);
 		ieee80211_ifdetach(&sc->sc_ic);
 		if_detach(ifp);
 		callout_halt(&sc->sc_scan_to, NULL);
 		callout_destroy(&sc->sc_scan_to);
+		callout_halt(&sc->sc_link_to, NULL);
+		callout_destroy(&sc->sc_link_to);
 	}
 	if (sc->sc_ih != NULL)
 		pci_intr_disestablish(sc->sc_pc, sc->sc_ih);
